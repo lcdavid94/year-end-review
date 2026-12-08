@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>年终述职 — 职场生存卡牌</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-sigil">✦</span>
+        <div>
+          <h1 id="brand-title">年终述职</h1>
+          <div class="subtitle" id="edition-label">年底 S 绩效争夺战 • 27 张牌</div>
+        </div>
+      </div>
+
+      <div class="status-pill" id="status-banner">
+        <span class="pulse-dot" id="status-dot"></span>
+        <span id="status-text">正在连接牌桌...</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost" id="btn-card-guide">卡牌图鉴</button>
+        <button class="btn btn-ghost" id="btn-new-game-header">新开一局</button>
+      </div>
+    </header>
+
+    <!-- LOBBY VIEW -->
+    <main id="lobby-view" class="lobby-container hidden">
+      <section class="lobby-card">
+        <h2 id="lobby-heading">《年终述职》—— 准备开会</h2>
+        <p class="lobby-desc" id="lobby-desc">
+          年底了，部门里只剩一个 <strong>S 绩效名额</strong>，还有人传公司要裁员。每个人手里那张牌，就是你眼下的靠山或筹码；一局结束时，谁的靠山最硬，谁就赢下这一局。
+        </p>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="human-name" id="label-human-name">你的花名</label>
+            <input id="human-name" type="text" value="老王" maxlength="24" />
+          </div>
+          <div class="form-group">
+            <label for="sanity-mode" id="label-sanity-mode">半夜看群（理智检定）翻牌方式</label>
+            <select id="sanity-mode">
+              <option value="one_by_one" id="opt-sanity-one" selected>逐张翻开（翻到内卷卡立即停止）</option>
+              <option value="all_at_once" id="opt-sanity-all">一次性翻开全部 N 张</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="banter-mode" id="label-banter-mode">同事台词（聊天）</label>
+            <select id="banter-mode">
+              <option value="on" id="opt-banter-on" selected>开启（带职场人设台词）</option>
+              <option value="off" id="opt-banter-off">关闭（安静模式，更快）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="model-hint" id="model-hint">
+          <strong>关于电脑对手模型：</strong> 子代理支持 <code>inherit</code>（跟随当前对话所选模型）、<code>flash_lite</code>（最快）、<code>flash</code>（均衡）与 <code>pro</code>（最强推理）。
+        </div>
+
+        <h3 class="section-title" id="section-cpus">部门同事（AI 对手）</h3>
+        <div id="cpu-config-list" class="cpu-config-grid"></div>
+
+        <div class="lobby-footer">
+          <button class="btn btn-primary btn-lg" id="btn-start-match">开始述职</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- TABLE + SIDEBAR VIEW -->
+    <main id="table-view" class="workspace-grid hidden">
+      <!-- LEFT / MAIN: ROUNDED FELT TABLE -->
+      <section class="table-stage" id="table-stage">
+        <div id="fx-layer" class="fx-layer"></div>
+
+        <div class="felt-table" id="felt-table">
+          <!-- TOP ROW: CORNER DECK DOCK (LEFT) + TOP SEAT (cpu-2) + RIGHT SPACER -->
+          <div class="table-top-row">
+            <div class="corner-deck-dock" id="deck-pile">
+              <div class="round-pill"><span id="round-prefix">第 </span><span id="round-num">1</span><span id="round-suffix"> 局</span></div>
+              <div class="corner-piles">
+                <div class="pile-slot">
+                  <div class="deck-stack" id="deck-stack"></div>
+                  <div class="pile-caption"><span id="deck-label">牌堆：</span> <strong id="deck-count">0</strong></div>
+                </div>
+                <div class="pile-slot">
+                  <div class="mini-card-back aside-card" id="aside-card" title="开局暗扣 1 张牌"></div>
+                  <div class="pile-caption" id="aside-label">暗扣牌</div>
+                </div>
+                <div class="pile-slot">
+                  <div class="eggs-mini-card" id="eggs-card" title="锅（0 点）— 只有“抢功劳的同事”会把它甩到别人手上">
+                    <span class="mini-val">0</span>
+                    <span class="mini-name" id="eggs-short-name">锅</span>
+                  </div>
+                  <div class="pile-caption" id="eggs-status">在一旁</div>
+                </div>
+              </div>
+              <div class="rlyeh-banner hidden" id="rlyeh-top-box">
+                <span id="rlyeh-top-prefix">🌊 牌顶明牌：</span> <strong id="rlyeh-top-card">—</strong>
+              </div>
+            </div>
+
+            <div class="seat-slot seat-top" id="seat-cpu-2"></div>
+            <div class="corner-spacer"></div>
+          </div>
+
+          <!-- MIDDLE ROW: LEFT SEAT (cpu-1) + CENTER PLAY & DISCARD ARENA + RIGHT SEAT (cpu-3) -->
+          <div class="table-mid-row">
+            <div class="seat-slot seat-left" id="seat-cpu-1"></div>
+
+            <div class="felt-center">
+              <div class="felt-discard-zone zone-top" id="discard-lane-cpu-2"></div>
+
+              <div class="felt-center-mid">
+                <div class="felt-discard-zone zone-left" id="discard-lane-cpu-1"></div>
+
+                <div class="felt-focal">
+                  <div id="action-spotlight" class="action-spotlight hidden"></div>
+                  <div id="result-panel" class="center-overlay hidden"></div>
+                  <div id="special-action-panel" class="center-overlay hidden"></div>
+                </div>
+
+                <div class="felt-discard-zone zone-right" id="discard-lane-cpu-3"></div>
+              </div>
+
+              <div class="felt-discard-zone zone-bottom" id="discard-lane-human"></div>
+            </div>
+
+            <div class="seat-slot seat-right" id="seat-cpu-3"></div>
+          </div>
+
+          <!-- BOTTOM SEAT: HUMAN PLAYER -->
+          <div class="seat-bottom" id="human-area">
+            <div class="human-meta" id="human-meta"></div>
+            <div class="human-play-row">
+              <div class="hand-container" id="human-hand"></div>
+              <div class="action-controls" id="action-controls"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT SIDEBAR: CHRONICLE, SECRET KNOWLEDGE & CARD COUNTER -->
+      <aside class="sidebar">
+        <div class="sidebar-panel log-panel">
+          <div class="panel-header log-header-row">
+            <span id="log-title">📜 部门大事件</span>
+            <span id="log-queue-indicator" class="log-queue-pill hidden"></span>
+          </div>
+          <div id="public-log" class="public-log"></div>
+        </div>
+
+        <div class="sidebar-panel private-notes-box">
+          <div class="panel-header">
+            <span id="notes-title">🔍 秘密情报（本局）</span>
+          </div>
+          <div id="private-notes-list" class="private-notes-list">
+            <div class="muted" id="notes-empty">本局暂未探查到任何秘密手牌。</div>
+          </div>
+        </div>
+
+        <div class="sidebar-panel card-counter-box" id="card-counter-panel">
+          <div class="panel-header card-counter-header">
+            <span id="counter-title">🧮 记牌器（场上剩余）</span>
+            <span class="counter-sub" id="counter-subtitle">已扣除弃牌与你的手牌</span>
+          </div>
+          <div id="card-counter-grid" class="card-counter-grid"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Card Reference Modal -->
+  <div id="card-guide-modal" class="modal hidden">
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 id="guide-title">《年终述职》27 张卡牌图鉴</h2>
+        <button class="btn btn-ghost" id="btn-close-guide">✕</button>
+      </div>
+      <div class="modal-body" id="card-guide-body"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
