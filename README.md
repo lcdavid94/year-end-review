@@ -2,6 +2,8 @@
 
 A standalone, 100% offline browser card game for 1 human player + 3 local PyTorch neural-network CPU opponents. Zero API keys, zero cloud dependencies.
 
+> 📖 **背景故事与完整中文规则**：参见 [RULES_ZH.md](RULES_ZH.md)
+
 ## Quick Start
 
 ```bash
