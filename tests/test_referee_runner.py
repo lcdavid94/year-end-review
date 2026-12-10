@@ -307,6 +307,96 @@ class TestRefereeRunner(unittest.TestCase):
         self.assertTrue(any((b.get("seat_dialogs") or {}).get("human", {}).get("kind") == "ask" for b in target_beats))
         self.assertTrue(any((b.get("seat_dialogs") or {}).get("cpu-3", {}).get("kind") == "yes" for b in target_beats))
 
+    def test_cpu_vs_cpu_peek_and_compare_never_leak_hidden_cards_in_views(self) -> None:
+        published_views: list[dict] = []
+
+        def factory(player_id: str, model: str):
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
+
+            return call_turn
+
+        ctrl = self._make_controller(factory)
+        orig_pub = ctrl.session.publish
+
+        def spy_pub(state, pres=None, *, commit=False, last_error=None):
+            v = orig_pub(state, pres, commit=commit, last_error=last_error)
+            published_views.append(v)
+            return v
+
+        ctrl.session.publish = spy_pub  # type: ignore[method-assign]
+
+        # 1. CPU-1 peeks at CPU-2 holding cthulhu (辞职信)
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state["current_player_idx"] = 1
+        state["phase"] = "awaiting_move"
+        state["players"][1]["hand"] = ["the_fed", "the_urchin"]
+        state["players"][2]["hand"] = ["cthulhu"]
+        ctrl._set_state(state)
+        ctrl._spawn_all_cpus(state)
+
+        res = _run(ctrl._apply_move_paced(state, "cpu-1", {"card_id": "the_fed", "mode": "sane", "target": "cpu-2"}))
+        self.assertTrue(res["ok"])
+        for v in published_views:
+            dialogs = (v.get("presentation") or {}).get("seat_dialogs") or {}
+            for d in dialogs.values():
+                self.assertNotIn("辞职信", d.get("text", ""))
+            for p in v["players"]:
+                if p["id"] != "human":
+                    self.assertNotIn("hand", p)
+
+        # 2. CPU-1 compares with CPU-2 (tie: both hold the_boxer -> neither eliminated -> neither card leaked!)
+        published_views.clear()
+        state2 = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state2["current_player_idx"] = 1
+        state2["phase"] = "awaiting_move"
+        state2["players"][1]["hand"] = ["the_boxer", "the_sailor"]
+        state2["players"][2]["hand"] = ["the_sailor"]
+        ctrl._set_state(state2)
+        res2 = _run(ctrl._apply_move_paced(state2, "cpu-1", {"card_id": "the_boxer", "mode": "sane", "target": "cpu-2"}))
+        self.assertTrue(res2["ok"])
+        for v in published_views:
+            dialogs = (v.get("presentation") or {}).get("seat_dialogs") or {}
+            for d in dialogs.values():
+                self.assertNotIn("HR", d.get("text", ""))
+
+    def test_structured_events_emitted_for_sanity_immune_compare_and_stowaway(self) -> None:
+        # Sanity fail emits sanity_check -> sanity_flip -> sanity_result(passed=False) -> eliminated
+        s1 = engine.create_match({}, seed=42)
+        s1["players"][0]["discards"] = ["cultists"]
+        s1["deck"].append("deep_one")
+        r1 = engine.start_turn(s1)
+        kinds1 = [e["event"] for e in r1["events"]]
+        self.assertIn("sanity_check", kinds1)
+        self.assertIn("sanity_flip", kinds1)
+        self.assertIn("sanity_result", kinds1)
+        self.assertIn("eliminated", kinds1)
+
+        # Immune save on Card 1 hit emits guess_result(hit=True) + immune_saved (NOT eliminated)
+        s2 = engine.create_match({}, seed=42)
+        s2["current_player_idx"] = 0
+        s2["phase"] = "awaiting_move"
+        s2["players"][0]["hand"] = ["investigators", "the_fed"]
+        s2["players"][1]["hand"] = ["the_boxer"]
+        s2["players"][1]["elimination_immune"] = True
+        r2 = engine.apply_move(s2, "human", {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": 3})
+        kinds2 = [e["event"] for e in r2["events"]]
+        self.assertIn("guess_result", kinds2)
+        self.assertIn("immune_saved", kinds2)
+        self.assertNotIn("eliminated", kinds2)
+
+        # Stowaway insane emits steal + eggs_given
+        s3 = engine.create_match({}, seed=42)
+        s3["current_player_idx"] = 0
+        s3["phase"] = "awaiting_move"
+        s3["players"][0]["discards"] = ["cultists"]
+        s3["players"][0]["hand"] = ["stowaway", "the_fed"]
+        s3["players"][1]["hand"] = ["the_sailor"]
+        r3 = engine.apply_move(s3, "human", {"card_id": "stowaway", "mode": "insane", "target": "cpu-1"})
+        kinds3 = [e["event"] for e in r3["events"]]
+        self.assertIn("steal", kinds3)
+        self.assertIn("eggs_given", kinds3)
+
 
 class _InMemoryHTTPResult:
     def __init__(self) -> None:

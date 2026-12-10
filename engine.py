@@ -297,7 +297,18 @@ def start_new_round(state: dict[str, Any], seed: int | None = None) -> None:
     )
 
 
-def eliminate_player(state: dict[str, Any], player: dict[str, Any], reason: str) -> bool:
+def _emit(events: list[dict[str, Any]] | None, kind: str, **fields: Any) -> None:
+    if events is not None:
+        events.append({"event": kind, **fields})
+
+
+def eliminate_player(
+    state: dict[str, Any],
+    player: dict[str, Any],
+    reason: str,
+    *,
+    events: list[dict[str, Any]] | None = None,
+) -> bool:
     """Eliminate player unless shielded by Necronomicon (Insane). Returns True if eliminated."""
     tid = state_theme(state)
     if not player["active"]:
@@ -309,14 +320,17 @@ def eliminate_player(state: dict[str, Any], player: dict[str, Any], reason: str)
             kind="action",
             actor=player["id"],
         )
+        _emit(events, "immune_saved", player_id=player["id"], reason=reason)
         return False
     player["active"] = False
     player["protected"] = False
     player["elimination_immune"] = False
     revealed = []
+    revealed_ids = []
     while player["hand"]:
         cid = player["hand"].pop()
         player["discards"].append(cid)
+        revealed_ids.append(cid)
         ci = card_info(cid, tid)
         revealed.append(f"{ci['name']} ({ci['value']})")
     rev_str = themes.t(tid, "eliminated_reveal_suffix", revealed=", ".join(revealed)) if revealed else ""
@@ -326,6 +340,7 @@ def eliminate_player(state: dict[str, Any], player: dict[str, Any], reason: str)
         kind="elimination",
         actor=player["id"],
     )
+    _emit(events, "eliminated", player_id=player["id"], reason=reason, revealed=revealed_ids)
     return True
 
 
@@ -355,6 +370,8 @@ def resolve_round_end(
     reason: str,
     forced_winner_id: str | None = None,
     instant_match_win: bool = False,
+    *,
+    events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     tid = state_theme(state)
     survivors = active_players(state)
@@ -442,41 +459,62 @@ def resolve_round_end(
         state["match_winner"] = {"ids": match_winner_ids, "names": mw_names, "reason": reason}
         state["status_banner"] = themes.t(tid, "match_over_banner", winners=mw_str)
         add_log(state, themes.t(tid, "match_over_log", winners=mw_str), kind="match_end")
+        _emit(events, "match_ended", winner_ids=list(match_winner_ids), instant=instant_match_win)
     else:
         state["phase"] = "round_over"
         state["status_banner"] = themes.t(tid, "round_over_banner", round=state["round"], winners=winner_names)
+        _emit(events, "round_ended", winner_ids=[w["id"] for w in winners], instant=bool(forced_winner_id))
 
     return state["round_result"]
 
 
-def check_round_end(state: dict[str, Any]) -> bool:
+def check_round_end(state: dict[str, Any], *, events: list[dict[str, Any]] | None = None) -> bool:
     tid = state_theme(state)
     survivors = active_players(state)
     if len(survivors) <= 1:
-        resolve_round_end(state, themes.t(tid, "reason_last_standing"))
+        resolve_round_end(state, themes.t(tid, "reason_last_standing"), events=events)
         return True
     if len(state["deck"]) == 0:
-        resolve_round_end(state, themes.t(tid, "reason_deck_exhausted"))
+        resolve_round_end(state, themes.t(tid, "reason_deck_exhausted"), events=events)
         return True
     return False
 
 
-def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) -> dict[str, Any]:
+def _run_sanity_check_and_draw(
+    state: dict[str, Any],
+    player: dict[str, Any],
+    *,
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Run Sanity Check (if Insane) and draw 1 card for player."""
     tid = state_theme(state)
-    n_insane = insane_discard_count(player)
+    if events is None:
+        events = []
+    n_insane = insane_discard_count(player, tid)
     sanity_check_result = None
     if n_insane > 0:
+        _emit(events, "sanity_check", player_id=player["id"], required=n_insane)
         flipped = []
         revealed_other_world = False
         stop_on_insane = state.get("sanity_check_stop_on_insane", True)
-        for _ in range(n_insane):
+        for idx in range(n_insane):
             if not state["deck"]:
                 break
             c = state["deck"].pop()
             player["discards"].append(c)
             flipped.append(c)
-            if card_info(c, tid)["is_insane"]:
+            c_insane = bool(card_info(c, tid)["is_insane"])
+            _emit(
+                events,
+                "sanity_flip",
+                player_id=player["id"],
+                card_id=c,
+                is_insane=c_insane,
+                index=idx + 1,
+                required=n_insane,
+                immune=bool(player["elimination_immune"]),
+            )
+            if c_insane:
                 revealed_other_world = True
                 if stop_on_insane and not player["elimination_immune"]:
                     break
@@ -498,6 +536,7 @@ def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) ->
                     kind="sanity_pass",
                     actor=player["id"],
                 )
+                _emit(events, "sanity_result", player_id=player["id"], passed=True, immune_saved=True)
             else:
                 add_log(
                     state,
@@ -512,14 +551,16 @@ def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) ->
                     kind="sanity_fail",
                     actor=player["id"],
                 )
-                eliminate_player(state, player, themes.t(tid, "reason_failed_sanity"))
-                if check_round_end(state):
+                _emit(events, "sanity_result", player_id=player["id"], passed=False, immune_saved=False)
+                eliminate_player(state, player, themes.t(tid, "reason_failed_sanity"), events=events)
+                if check_round_end(state, events=events):
                     return {
                         "ok": True,
                         "player_id": player["id"],
                         "sanity_check": sanity_check_result,
                         "phase": state["phase"],
                         "round_ended": True,
+                        "events": events,
                     }
                 state["current_player_idx"] = next_active_idx(state, state["current_player_idx"])
                 state["phase"] = "turn_start"
@@ -534,6 +575,7 @@ def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) ->
                     "eliminated_on_sanity_check": True,
                     "next_player_id": next_p["id"],
                     "phase": state["phase"],
+                    "events": events,
                 }
         else:
             add_log(
@@ -549,19 +591,22 @@ def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) ->
                 kind="sanity_pass",
                 actor=player["id"],
             )
+            _emit(events, "sanity_result", player_id=player["id"], passed=True, immune_saved=False)
 
     if not state["deck"]:
-        resolve_round_end(state, themes.t(tid, "reason_deck_after_sanity"))
+        resolve_round_end(state, themes.t(tid, "reason_deck_after_sanity"), events=events)
         return {
             "ok": True,
             "player_id": player["id"],
             "sanity_check": sanity_check_result,
             "phase": state["phase"],
             "round_ended": True,
+            "events": events,
         }
 
     drawn = state["deck"].pop()
     player["hand"].append(drawn)
+    _emit(events, "card_drawn", player_id=player["id"], source="deck", card_id=drawn)
     state["phase"] = "awaiting_move"
     state["status_banner"] = (
         themes.t(tid, "your_turn_banner")
@@ -573,17 +618,19 @@ def _run_sanity_check_and_draw(state: dict[str, Any], player: dict[str, Any]) ->
         "player_id": player["id"],
         "sanity_check": sanity_check_result,
         "phase": state["phase"],
+        "events": events,
     }
 
 
 def start_turn(state: dict[str, Any]) -> dict[str, Any]:
     """Start current player's turn: clear protection, check R'lyeh BEFORE Sanity Check, then Sanity Check + draw."""
     tid = state_theme(state)
+    events: list[dict[str, Any]] = []
     if state["phase"] != "turn_start":
-        return {"ok": False, "error": f"Cannot start turn in phase '{state['phase']}'"}
+        return {"ok": False, "error": f"Cannot start turn in phase '{state['phase']}'", "events": events}
 
-    if check_round_end(state):
-        return {"ok": True, "phase": state["phase"], "round_ended": True}
+    if check_round_end(state, events=events):
+        return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events}
 
     player = state["players"][state["current_player_idx"]]
     if not player["active"]:
@@ -592,36 +639,40 @@ def start_turn(state: dict[str, Any]) -> dict[str, Any]:
 
     state["turn_number"] += 1
     player["protected"] = False
+    _emit(events, "turn_started", player_id=player["id"])
 
     # R'lyeh Insane: at the start of your next turn (BEFORE Sanity Check), you may end the round!
     if state["rlyeh_owner"] == player["id"]:
         state["phase"] = "awaiting_rlyeh_decision"
         state["status_banner"] = themes.t(tid, "rlyeh_prompt_banner", name=player["name"])
+        _emit(events, "rlyeh_prompt", player_id=player["id"])
         return {
             "ok": True,
             "player_id": player["id"],
             "phase": state["phase"],
+            "events": events,
         }
 
-    return _run_sanity_check_and_draw(state, player)
+    return _run_sanity_check_and_draw(state, player, events=events)
 
 
 def apply_rlyeh_decision(state: dict[str, Any], player_id: str, end_round: bool) -> dict[str, Any]:
     tid = state_theme(state)
+    events: list[dict[str, Any]] = []
     if state["phase"] != "awaiting_rlyeh_decision":
-        return {"ok": False, "error": f"Not awaiting R'lyeh decision (phase={state['phase']})"}
+        return {"ok": False, "error": f"Not awaiting R'lyeh decision (phase={state['phase']})", "events": events}
     player = state["players"][state["current_player_idx"]]
     if player["id"] != player_id:
-        return {"ok": False, "error": f"It is {player['id']}'s turn, not {player_id}"}
+        return {"ok": False, "error": f"It is {player['id']}'s turn, not {player_id}", "events": events}
 
     state["rlyeh_owner"] = None
     if end_round:
         add_log(state, themes.t(tid, "rlyeh_end_log", name=player["name"]), kind="action", actor=player["id"])
-        resolve_round_end(state, themes.t(tid, "reason_rlyeh_end", name=player["name"]))
-        return {"ok": True, "phase": state["phase"], "round_ended": True}
+        resolve_round_end(state, themes.t(tid, "reason_rlyeh_end", name=player["name"]), events=events)
+        return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events}
 
     add_log(state, themes.t(tid, "rlyeh_decline_log", name=player["name"]), kind="action", actor=player["id"])
-    return _run_sanity_check_and_draw(state, player)
+    return _run_sanity_check_and_draw(state, player, events=events)
 
 
 def get_valid_targets(state: dict[str, Any], actor_id: str, target_rule: str) -> list[str]:
@@ -738,8 +789,9 @@ def compute_legal_moves(state: dict[str, Any], player_id: str) -> list[dict[str,
 def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> dict[str, Any]:
     """Validate and apply a move for player_id."""
     tid = state_theme(state)
+    events: list[dict[str, Any]] = []
     if state["players"][state["current_player_idx"]]["id"] != player_id:
-        return {"ok": False, "error": f"Not {player_id}'s turn."}
+        return {"ok": False, "error": f"Not {player_id}'s turn.", "events": events}
 
     player = get_player(state, player_id)
 
@@ -799,7 +851,8 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             kind="action",
             actor=player["id"],
         )
-        return _finish_turn(state)
+        _emit(events, "tillinghast_done", actor=player["id"], targets=[tgt["player_id"] for tgt in targets])
+        return _finish_turn(state, events=events)
 
     if phase != "awaiting_move":
         return {"ok": False, "error": f"Cannot apply move in phase '{phase}'."}
@@ -851,11 +904,12 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
         guess = None
 
     # Record prior Other World discard count BEFORE playing this card (Cthulhu itself doesn't count!)
-    prior_insane_count = insane_discard_count(player)
+    prior_insane_count = insane_discard_count(player, tid)
 
     # Play card into discard zone
     player["hand"].remove(card_id)
     player["discards"].append(card_id)
+    _emit(events, "card_played", player_id=player["id"], card_id=card_id, mode=mode, target_id=target_id, guess=guess)
     info = card_info(card_id, tid)
     mode_tag = themes.t(tid, "mode_tag_insane" if mode == "insane" else "mode_tag_sane")
 
@@ -872,12 +926,15 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             )
         else:
             pulled = []
+            pulled_ids = []
             for _ in range(2):
                 if state["deck"]:
                     c = state["deck"].pop()
                     target["discards"].append(c)
+                    pulled_ids.append(c)
                     ci = card_info(c, tid)
                     pulled.append(f"{ci['name']} ({ci['value']})")
+            _emit(events, "deck_to_discard", target=target["id"], card_ids=pulled_ids)
             pulled_str = ", ".join(pulled) if pulled else themes.t(tid, "tommy_gun_empty")
             add_log(
                 state,
@@ -908,7 +965,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
     # --- 0: Stowaway Eggs (Other World) ---
     elif card_id == "stowaway_eggs":
         add_log(state, themes.t(tid, "eggs_play_log", name=player["name"]), kind="action", actor=player["id"])
-        eliminate_player(state, player, themes.t(tid, "reason_played_eggs"))
+        eliminate_player(state, player, themes.t(tid, "reason_played_eggs"), events=events)
 
     # --- 1: 八卦同事 / 狼性文化信徒 ---
     elif card_id in ("investigators", "cultists"):
@@ -931,7 +988,8 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         kind="action",
                         actor=player["id"],
                     )
-                    eliminate_player(state, target, themes.t(tid, "reason_cultists_one", name=player["name"]))
+                    _emit(events, "guess_result", actor=player["id"], target=target["id"], guess=guess, hit=True, hit_on_one=True)
+                    eliminate_player(state, target, themes.t(tid, "reason_cultists_one", name=player["name"]), events=events)
                 elif t_val == guess:
                     add_log(
                         state,
@@ -939,7 +997,8 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         kind="action",
                         actor=player["id"],
                     )
-                    eliminate_player(state, target, themes.t(tid, "reason_cultists_guess", name=player["name"], guess=guess))
+                    _emit(events, "guess_result", actor=player["id"], target=target["id"], guess=guess, hit=True, hit_on_one=False)
+                    eliminate_player(state, target, themes.t(tid, "reason_cultists_guess", name=player["name"], guess=guess), events=events)
                 else:
                     add_log(
                         state,
@@ -947,6 +1006,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         kind="action",
                         actor=player["id"],
                     )
+                    _emit(events, "guess_result", actor=player["id"], target=target["id"], guess=guess, hit=False, hit_on_one=False)
             else:
                 if t_val == guess:
                     add_log(
@@ -955,7 +1015,8 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         kind="action",
                         actor=player["id"],
                     )
-                    eliminate_player(state, target, themes.t(tid, "reason_guessed", name=player["name"], guess=guess))
+                    _emit(events, "guess_result", actor=player["id"], target=target["id"], guess=guess, hit=True, hit_on_one=False)
+                    eliminate_player(state, target, themes.t(tid, "reason_guessed", name=player["name"], guess=guess), events=events)
                 else:
                     add_log(
                         state,
@@ -963,6 +1024,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         kind="action",
                         actor=player["id"],
                     )
+                    _emit(events, "guess_result", actor=player["id"], target=target["id"], guess=guess, hit=False, hit_on_one=False)
 
     # --- 2: IT 网管 / 凌晨两点的咖啡 ---
     elif card_id in ("the_fed", "nightgaunt"):
@@ -975,6 +1037,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             )
         else:
             t_card = card_info(target["hand"][0], tid)
+            _emit(events, "peek", actor=player["id"], target=target["id"], card_id=t_card["id"])
             add_log(
                 state,
                 themes.t(tid, "card2_peek_log", name=player["name"], card=info["name"], mode_tag=mode_tag, target=target["name"]),
@@ -989,9 +1052,12 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             )
             if card_id == "nightgaunt" and mode == "insane":
                 if not state["deck"]:
-                    resolve_round_end(state, themes.t(tid, "reason_deck_before_nightgaunt"))
-                    return {"ok": True, "phase": state["phase"], "round_ended": True}
-                player["hand"].append(state["deck"].pop())
+                    resolve_round_end(state, themes.t(tid, "reason_deck_before_nightgaunt"), events=events)
+                    return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events}
+                drawn = state["deck"].pop()
+                player["hand"].append(drawn)
+                _emit(events, "extra_turn", player_id=player["id"])
+                _emit(events, "card_drawn", player_id=player["id"], source="deck", card_id=drawn)
                 add_log(
                     state,
                     themes.t(tid, "nightgaunt_extra_log", name=player["name"]),
@@ -1004,7 +1070,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     if player["is_human"]
                     else themes.t(tid, "nightgaunt_extra_cpu_banner", name=player["name"])
                 )
-                return {"ok": True, "phase": state["phase"], "extra_turn": True}
+                return {"ok": True, "phase": state["phase"], "extra_turn": True, "events": events}
 
     # --- 3: 绩效面谈 / 卷王 ---
     elif card_id in ("the_boxer", "deep_one"):
@@ -1016,14 +1082,14 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 actor=player["id"],
             )
         elif card_id == "deep_one" and mode == "insane":
-            if not is_player_insane(target):
+            if not is_player_insane(target, tid):
                 add_log(
                     state,
                     themes.t(tid, "deep_one_hit_log", name=player["name"], mode_tag=mode_tag, target=target["name"]),
                     kind="action",
                     actor=player["id"],
                 )
-                eliminate_player(state, target, themes.t(tid, "reason_deep_one", name=player["name"]))
+                eliminate_player(state, target, themes.t(tid, "reason_deep_one", name=player["name"]), events=events)
             else:
                 add_log(
                     state,
@@ -1053,18 +1119,22 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 ],
             )
             if p_card["value"] > t_card["value"]:
+                _emit(events, "compare", actor=player["id"], target=target["id"], actor_card=p_card["id"], target_card=t_card["id"], loser=target["id"])
                 add_log(state, themes.t(tid, "compare_target_lower_log", name=player["name"], target=target["name"], card=info["name"]), kind="action", actor=player["id"])
-                eliminate_player(state, target, themes.t(tid, "reason_lost_compare", name=player["name"]))
+                eliminate_player(state, target, themes.t(tid, "reason_lost_compare", name=player["name"]), events=events)
             elif t_card["value"] > p_card["value"]:
+                _emit(events, "compare", actor=player["id"], target=target["id"], actor_card=p_card["id"], target_card=t_card["id"], loser=player["id"])
                 add_log(state, themes.t(tid, "compare_actor_lower_log", name=player["name"], target=target["name"], card=info["name"]), kind="action", actor=player["id"])
-                eliminate_player(state, player, themes.t(tid, "reason_lost_compare", name=target["name"]))
+                eliminate_player(state, player, themes.t(tid, "reason_lost_compare", name=target["name"]), events=events)
             else:
+                _emit(events, "compare", actor=player["id"], target=target["id"], actor_card=p_card["id"], target_card=t_card["id"], loser=None)
                 add_log(state, themes.t(tid, "compare_tie_log", name=player["name"], target=target["name"], card=info["name"]), kind="action", actor=player["id"])
 
     # --- 4: 年假申请 / 老板的把柄 ---
     elif card_id in ("the_urchin", "necronomicon"):
         if card_id == "necronomicon" and mode == "insane":
             player["elimination_immune"] = True
+            _emit(events, "immune_granted", player_id=player["id"])
             add_log(
                 state,
                 themes.t(tid, "necronomicon_insane_log", name=player["name"], mode_tag=mode_tag),
@@ -1073,6 +1143,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             )
         else:
             player["protected"] = True
+            _emit(events, "protected", player_id=player["id"])
             add_log(
                 state,
                 themes.t(tid, "card4_sane_log", name=player["name"], card=info["name"]),
@@ -1092,15 +1163,19 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
         elif card_id == "stowaway" and mode == "insane":
             stolen_id = target["hand"].pop()
             player["hand"].append(stolen_id)
+            _emit(events, "steal", actor=player["id"], target=target["id"], card_id=stolen_id)
             gave_eggs = bool(state["stowaway_eggs_available"])
             if gave_eggs:
                 state["stowaway_eggs_available"] = False
                 target["hand"].append("stowaway_eggs")
+                _emit(events, "eggs_given", actor=player["id"], target=target["id"], card_id="stowaway_eggs")
                 egg_msg = themes.t(tid, "stowaway_egg_msg", target=target["name"])
             else:
+                had_deck = bool(state["deck"])
                 rep = draw_from_deck_or_aside(state)
                 if rep:
                     target["hand"].append(rep)
+                    _emit(events, "redraw", target=target["id"], card_id=rep, source="deck" if had_deck else "aside")
                 egg_msg = themes.t(tid, "stowaway_draw_msg", target=target["name"])
             add_log(
                 state,
@@ -1132,11 +1207,12 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 if player["is_human"]
                 else themes.t(tid, "stowaway_cpu_banner", name=player["name"])
             )
-            return {"ok": True, "phase": state["phase"], "extra_turn": True}
+            return {"ok": True, "phase": state["phase"], "extra_turn": True, "events": events}
         else:
             discarded = target["hand"].pop()
             target["discards"].append(discarded)
             d_info = card_info(discarded, tid)
+            _emit(events, "forced_discard", target=target["id"], card_id=discarded)
             add_log(
                 state,
                 themes.t(
@@ -1153,15 +1229,19 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             )
             # Note: Stowaway Eggs does NOT eliminate when discarded!
             if discarded in ELIMINATION_ON_DISCARD_IDS:
-                eliminated = eliminate_player(state, target, themes.t(tid, "reason_discarded_fatal", card_name=d_info["name"]))
+                eliminated = eliminate_player(state, target, themes.t(tid, "reason_discarded_fatal", card_name=d_info["name"]), events=events)
                 if not eliminated:
+                    had_deck = bool(state["deck"])
                     rep = draw_from_deck_or_aside(state)
                     if rep:
                         target["hand"].append(rep)
+                        _emit(events, "redraw", target=target["id"], card_id=rep, source="deck" if had_deck else "aside")
             else:
+                had_deck = bool(state["deck"])
                 rep = draw_from_deck_or_aside(state)
                 if rep:
                     target["hand"].append(rep)
+                    _emit(events, "redraw", target=target["id"], card_id=rep, source="deck" if had_deck else "aside")
 
     # --- 6: HR / 空降 VP ---
     elif card_id in ("the_sailor", "randall_tillinghast"):
@@ -1190,6 +1270,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     "pool": pool,
                     "pool_cards": [card_info(c, tid) for c in pool],
                 }
+                _emit(events, "tillinghast_collect", actor=player["id"], targets=[o["id"] for o in others])
                 add_private_note(
                     player,
                     state["round"],
@@ -1208,7 +1289,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     if player["is_human"]
                     else themes.t(tid, "tillinghast_cpu_banner", name=player["name"])
                 )
-                return {"ok": True, "phase": state["phase"], "needs_followup": True}
+                return {"ok": True, "phase": state["phase"], "needs_followup": True, "events": events}
         else:
             if target is None:
                 add_log(state, themes.t(tid, "card6_no_target", name=player["name"], card=info["name"]), kind="action", actor=player["id"])
@@ -1216,6 +1297,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 player["hand"], target["hand"] = target["hand"], player["hand"]
                 given_id = target["hand"][0]
                 received_id = player["hand"][0]
+                _emit(events, "swap", a=player["id"], b=target["id"])
                 add_log(
                     state,
                     themes.t(tid, "card6_trade_log", name=player["name"], card=info["name"], target=target["name"]),
@@ -1263,8 +1345,9 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     state,
                     themes.t(tid, "shoggoth_win_reason", name=player["name"], rem_card=rem_info["name"], rem_val=rem_info["value"]),
                     forced_winner_id=player["id"],
+                    events=events,
                 )
-                return {"ok": True, "phase": state["phase"], "round_ended": True}
+                return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events}
             else:
                 add_log(
                     state,
@@ -1278,7 +1361,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
     # --- 8: 老板的亲戚 / 辞职信 ---
     elif card_id == "the_dilettante":
         add_log(state, themes.t(tid, "dilettante_play_log", name=player["name"]), kind="action", actor=player["id"])
-        eliminate_player(state, player, themes.t(tid, "reason_played_dilettante"))
+        eliminate_player(state, player, themes.t(tid, "reason_played_dilettante"), events=events)
 
     elif card_id == "cthulhu":
         if mode == "insane" and prior_insane_count >= 2:
@@ -1293,24 +1376,25 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 themes.t(tid, "cthulhu_win_reason", name=player["name"]),
                 forced_winner_id=player["id"],
                 instant_match_win=True,
+                events=events,
             )
-            return {"ok": True, "phase": state["phase"], "round_ended": True}
+            return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events}
         else:
             add_log(state, themes.t(tid, "cthulhu_early_log", name=player["name"]), kind="action", actor=player["id"])
-            eliminate_player(state, player, themes.t(tid, "reason_played_cthulhu_early"))
+            eliminate_player(state, player, themes.t(tid, "reason_played_cthulhu_early"), events=events)
 
-    return _finish_turn(state)
+    return _finish_turn(state, events=events)
 
 
-def _finish_turn(state: dict[str, Any]) -> dict[str, Any]:
+def _finish_turn(state: dict[str, Any], *, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     tid = state_theme(state)
-    if check_round_end(state):
-        return {"ok": True, "phase": state["phase"], "round_ended": True}
+    if check_round_end(state, events=events):
+        return {"ok": True, "phase": state["phase"], "round_ended": True, "events": events or []}
     state["current_player_idx"] = next_active_idx(state, state["current_player_idx"])
     state["phase"] = "turn_start"
     next_p = state["players"][state["current_player_idx"]]
     state["status_banner"] = themes.t(tid, "next_player_banner", next_name=next_p["name"])
-    return {"ok": True, "phase": state["phase"], "next_player_id": next_p["id"]}
+    return {"ok": True, "phase": state["phase"], "next_player_id": next_p["id"], "events": events or []}
 
 
 def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:

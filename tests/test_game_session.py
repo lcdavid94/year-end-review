@@ -71,6 +71,63 @@ class TestPublishedViewIsolation(unittest.TestCase):
         self.assertNotEqual(view["public_log"][-1]["text"], "mutated")
 
 
+def _rule_fields(state: dict) -> dict:
+    return {
+        "phase": state["phase"],
+        "current_player_idx": state["current_player_idx"],
+        "deck": list(state["deck"]),
+        "hands": [list(p["hand"]) for p in state["players"]],
+        "discards": [list(p["discards"]) for p in state["players"]],
+        "active": [p["active"] for p in state["players"]],
+    }
+
+
+def _run(coro):
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
+class TestCommittedStateStaysCurrent(unittest.TestCase):
+    def test_committed_state_matches_live_state_during_cpu_turns_and_at_human_input(self) -> None:
+        session = GameSession()
+        mismatches: list[str] = []
+        cpu_calls = {"n": 0}
+
+        def checking_factory(_pid: str, _model: str):
+            async def call_turn(state: dict, pid: str) -> dict:
+                # `state` is a copy of the live state at the moment the CPU is asked to move.
+                cpu_calls["n"] += 1
+                if _rule_fields(session.committed_state) != _rule_fields(state):
+                    mismatches.append(f"stale committed_state during {pid}'s turn")
+                return rr.build_fallback_move(state, pid)
+
+            return call_turn
+
+        for seed in range(1, 4):
+            ctrl = rr.RefereeController(
+                agent_factory=checking_factory,
+                session=session,
+                log_fn=lambda _m: None,
+                cpu_timeout_s=None,
+                pace_scale=0.0,
+            )
+            _run(ctrl.handle_event({"type": "new_game", "payload": {}}, seed=seed))
+            for _ in range(8):
+                live = ctrl.state
+                self.assertEqual(_rule_fields(session.committed_state), _rule_fields(live), f"seed={seed}")
+                if live["phase"] in ("round_over", "match_over"):
+                    break
+                self.assertEqual(live["players"][live["current_player_idx"]]["id"], "human")
+                move = rr.build_fallback_move(live, "human")
+                _run(ctrl.handle_event({"type": "human_move", "payload": move}))
+
+        self.assertGreater(cpu_calls["n"], 0)
+        self.assertEqual(mismatches, [])
+
+
 class TestRefereeEventLoop(unittest.TestCase):
     def setUp(self) -> None:
         if not _asyncio_loop_available():

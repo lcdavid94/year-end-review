@@ -104,6 +104,17 @@ class GameSession:
             self.view = view
             return view
 
+    def commit_state(self, state: dict[str, Any]) -> None:
+        """Record the referee's live state as authoritative without publishing a new view.
+
+        Called after every engine transition so `validate_human_move` never checks moves against
+        a state that is several CPU turns old while animations are still playing.
+        """
+        with self.lock:
+            if self._live_state is not None:
+                assert state is self._live_state, "commit_state() must be called with the referee's live state."
+            self.committed_state = copy.deepcopy(state)
+
     def publish_error(self, error_msg: str) -> dict[str, Any]:
         with self.lock:
             self.version += 1

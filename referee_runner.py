@@ -3,12 +3,12 @@
 Deterministic Python Referee Orchestrator for 《年终述职》 (Year-End Review 27-card game).
 
 Architecture:
-    Browser UI <--> server.py <--> referee_runner.py (engine.py) <--> Local PyTorch NN Agents
+    Browser UI <--> server.py <--> GameSession <--> referee_runner.py (engine.py + presentation.py) <--> Local PyTorch NN Agents
 
 Key guarantees:
-- Backend-driven step-by-step beat pacing for every turn.
-- Strict privacy: human_view.json never leaks opponent hands.
-- Never auto-advances round_over; stays alive after match_over for new_game / return_lobby.
+- Single source of truth: all rules execute exclusively in engine.py; referee_runner.py only paces/animates engine events.
+- Strict privacy: published views never leak opponent hands.
+- Never auto-advances round_over; control events (new_game / return_lobby) cancel running CPU chains cleanly.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable
 
 import engine
 from game_session import GameSession
+import presentation
 import themes
 
 SUPPORTED_MODELS = {"nn_easy", "nn_medium", "nn_hard"}
@@ -74,7 +75,7 @@ def build_fallback_move(state: dict[str, Any], player_id: str) -> dict[str, Any]
 
 
 class RefereeController:
-    """Pure-Python controller bridging GameSession, engine.py, and local CPU agents."""
+    """Pure-Python controller bridging GameSession, engine.py, presentation.py, and local CPU agents."""
 
     def __init__(
         self,
@@ -151,344 +152,32 @@ class RefereeController:
     def _publish_beat(
         self,
         state: dict[str, Any],
-        presentation: dict[str, Any] | None = None,
+        pres: dict[str, Any] | None = None,
         *,
         commit: bool = False,
         last_error: str | None = None,
     ) -> None:
-        """Publish a leak-proof human view snapshot to the in-memory GameSession."""
-        self.session.publish(state, presentation, commit=commit, last_error=last_error)
+        self.session.publish(state, pres, commit=commit, last_error=last_error)
+
+    async def _play_beats(
+        self,
+        beats: list[tuple[dict[str, Any], dict[str, Any], float, bool]],
+    ) -> None:
+        for beat_state, pres, pause_s, commit in beats:
+            self._publish_beat(beat_state, pres, commit=commit)
+            if pause_s > 0:
+                await self._pause(pause_s)
 
     async def _advance_until_input_paced(self, state: dict[str, Any]) -> None:
-        """
-        Step-by-step backend-driven turn start:
-        1. Player becomes active (1.4s)
-        2. R'lyeh pre-check if applicable
-        3. Sanity Check warning (2.0s) -> reveal card by card (1.8s each) -> fail elimination (2.6s) or pass (1.4s)
-        4. Draw card (1.2s)
-        """
-        tid = engine.state_theme(state)
+        """Advance turn_start transitions using engine.start_turn() and animate emitted events."""
         guard = 0
         while state["phase"] == "turn_start" and guard < 16:
             guard += 1
-            if engine.check_round_end(state):
-                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, commit=True)
-                return
-
-            player = state["players"][state["current_player_idx"]]
-            if not player["active"]:
-                state["current_player_idx"] = engine.next_active_idx(state, state["current_player_idx"])
-                player = state["players"][state["current_player_idx"]]
-
-            state["turn_number"] += 1
-            player["protected"] = False
-            player["last_banter"] = ""
-
-            # Beat 1: Player becomes active
-            state["status_banner"] = (
-                "轮到你了，准备行动..." if player["is_human"] else f"轮到 {player['name']}..."
-            )
-            self._publish_beat(
-                state,
-                {
-                    "interactive": False,
-                    "hide_result_overlay": True,
-                    "turn_ribbon": "★ 轮到你了" if player["is_human"] else "★ 行动中",
-                    "spotlight": {
-                        "tag": "回合开始",
-                        "text": f"轮到 {player['name']} 行动",
-                        "card": None,
-                    },
-                },
-                commit=True,
-            )
-            await self._pause(1.3)
-
-            # R'lyeh Insane pre-Sanity-Check decision
-            if state["rlyeh_owner"] == player["id"]:
-                state["phase"] = "awaiting_rlyeh_decision"
-                state["status_banner"] = themes.t(tid, "rlyeh_prompt_banner", name=player["name"])
-                self._publish_beat(
-                    state,
-                    {
-                        "interactive": bool(player["is_human"]),
-                        "hide_result_overlay": False,
-                        "turn_ribbon": "★ 轮到你了" if player["is_human"] else "💭 思考中...",
-                    },
-                    commit=True,
-                )
-                return
-
-            # Beat 2: Sanity Check (if Insane)
-            n_insane = engine.insane_discard_count(player)
-            if n_insane > 0:
-                stop_on_insane = state.get("sanity_check_stop_on_insane", True)
-                state["status_banner"] = f"🧠 {player['name']} 半夜醒来先看工作群（需翻 {n_insane} 张）..."
-                self._publish_beat(
-                    state,
-                    {
-                        "interactive": False,
-                        "hide_result_overlay": True,
-                        "sanity_check_id": player["id"],
-                        "turn_ribbon": "🧠 半夜看群",
-                        "spotlight": {
-                            "tag": f"🧠 半夜看工作群 —— {player['name']}",
-                            "text": f"{player['name']} 已卷疯（{n_insane} 张内卷卡）—— 准备查看工作群...",
-                            "card": None,
-                        },
-                    },
-                )
-                await self._pause(2.0)
-
-                flipped: list[str] = []
-                revealed_other_world = False
-                for idx_flip in range(n_insane):
-                    if not state["deck"]:
-                        break
-                    c = state["deck"].pop()
-                    player["discards"].append(c)
-                    flipped.append(c)
-                    c_info = engine.card_info(c, tid)
-                    is_ow = bool(c_info["is_insane"])
-                    if is_ow:
-                        revealed_other_world = True
-
-                    if is_ow and not player["elimination_immune"]:
-                        state["status_banner"] = f"💥 {player['name']} 翻到 {c_info['name']} ({c_info['value']}) —— 半夜看群崩溃！"
-                        self._publish_beat(
-                            state,
-                            {
-                                "interactive": False,
-                                "hide_result_overlay": True,
-                                "sanity_check_id": player["id"],
-                                "turn_ribbon": "🧠 半夜看群",
-                                "spotlight": {
-                                    "tag": f"💀 崩溃出局 —— {player['name']}",
-                                    "text": f"{player['name']} 翻到了 {c_info['name']} ({c_info['value']}) —— 内卷卡！半夜看群崩溃！",
-                                    "card": c_info,
-                                    "is_elim": True,
-                                },
-                            },
-                        )
-                        await self._pause(2.0)
-                        if stop_on_insane:
-                            break
-                    else:
-                        tag_suffix = "（内卷卡，但有老板把柄免疫！）" if is_ow else "普通卡，继续！"
-                        self._publish_beat(
-                            state,
-                            {
-                                "interactive": False,
-                                "hide_result_overlay": True,
-                                "sanity_check_id": player["id"],
-                                "turn_ribbon": "🧠 半夜看群",
-                                "spotlight": {
-                                    "tag": f"🧠 半夜看工作群 ({idx_flip + 1}/{n_insane}) —— {player['name']}",
-                                    "text": f"{player['name']} 翻出 {c_info['name']} ({c_info['value']}) —— {tag_suffix}",
-                                    "card": c_info,
-                                },
-                            },
-                        )
-                        await self._pause(1.8)
-
-                flipped_str = (
-                    ", ".join(f"{engine.card_info(c, tid)['name']} ({engine.card_info(c, tid)['value']})" for c in flipped)
-                    or themes.t(tid, "sanity_empty_cards")
-                )
-                plural = "" if n_insane == 1 else "s"
-                if revealed_other_world and not player["elimination_immune"]:
-                    engine.add_log(
-                        state,
-                        themes.t(tid, "sanity_fail_log", name=player["name"], needed=n_insane, plural=plural, drawn=flipped_str),
-                        kind="sanity_fail",
-                        actor=player["id"],
-                    )
-                    engine.eliminate_player(state, player, themes.t(tid, "reason_failed_sanity"))
-                    self._publish_beat(
-                        state,
-                        {
-                            "interactive": False,
-                            "hide_result_overlay": True,
-                            "sanity_check_id": None,
-                        },
-                        commit=True,
-                    )
-                    await self._pause(2.6)
-                    if engine.check_round_end(state):
-                        self._publish_beat(
-                            state,
-                            {"interactive": False, "hide_result_overlay": False},
-                            commit=True,
-                        )
-                        return
-                    state["current_player_idx"] = engine.next_active_idx(state, state["current_player_idx"])
-                    state["phase"] = "turn_start"
-                    next_p = state["players"][state["current_player_idx"]]
-                    state["status_banner"] = themes.t(tid, "sanity_fail_banner", name=player["name"], next_name=next_p["name"])
-                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
-                    continue
-                elif revealed_other_world and player["elimination_immune"]:
-                    engine.add_log(
-                        state,
-                        themes.t(tid, "sanity_immune_log", name=player["name"], needed=n_insane, drawn=flipped_str),
-                        kind="sanity_pass",
-                        actor=player["id"],
-                    )
-                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
-                    await self._pause(1.5)
-                else:
-                    engine.add_log(
-                        state,
-                        themes.t(tid, "sanity_pass_log", name=player["name"], needed=n_insane, plural=plural, drawn=flipped_str),
-                        kind="sanity_pass",
-                        actor=player["id"],
-                    )
-                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
-                    await self._pause(1.4)
-
-            # Deck empty after Sanity Check -> showdown
-            if not state["deck"]:
-                engine.resolve_round_end(state, themes.t(tid, "reason_deck_after_sanity"))
-                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, commit=True)
-                return
-
-            # Beat 3: Draw card
-            drawn = state["deck"].pop()
-            player["hand"].append(drawn)
-            state["phase"] = "awaiting_move"
-            if player["is_human"]:
-                state["status_banner"] = themes.t(tid, "your_turn_banner")
-                self._publish_beat(
-                    state,
-                    {
-                        "interactive": True,
-                        "hide_result_overlay": False,
-                        "turn_ribbon": "★ 轮到你了",
-                    },
-                    commit=True,
-                )
-            else:
-                state["status_banner"] = f"{player['name']} 摸了一张牌..."
-                self._publish_beat(
-                    state,
-                    {
-                        "interactive": False,
-                        "hide_result_overlay": True,
-                        "turn_ribbon": "★ 行动中",
-                        "spotlight": {
-                            "tag": "摸牌",
-                            "text": f"{player['name']} 摸了一张牌",
-                            "card": None,
-                        },
-                    },
-                    commit=True,
-                )
-                await self._pause(1.2)
-            return
-
-    def _build_ask_dialogs(
-        self,
-        actor_id: str,
-        card_id: str,
-        mode: str,
-        guess: int | None,
-    ) -> dict[str, dict[str, str]] | None:
-        if card_id in ("investigators", "cultists"):
-            if card_id == "cultists" and mode == "insane":
-                txt = f"💬 你手里是 1 点或者 {guess} 点吗？" if guess is not None else "💬 你手里是 1 点吗？"
-            else:
-                txt = f"💬 你手里是 {guess} 点吗？" if guess is not None else "💬 猜猜你的手牌..."
-            return {actor_id: {"kind": "ask", "text": txt}}
-        if card_id in ("the_fed", "nightgaunt"):
-            return {actor_id: {"kind": "ask", "text": "💬 让我看看你的电脑屏幕…"}}
-        if card_id == "deep_one" and mode == "insane":
-            return {actor_id: {"kind": "ask", "text": "💬 还在准点下班？卷出局吧！"}}
-        if card_id in ("the_boxer", "deep_one"):
-            return {actor_id: {"kind": "ask", "text": "💬 来做个绩效面谈，比比点数！"}}
-        return None
-
-    def _build_resolution_dialogs(
-        self,
-        pre_state: dict[str, Any],
-        post_state: dict[str, Any],
-        actor_id: str,
-        target_id: str | None,
-        card_id: str,
-        mode: str,
-    ) -> dict[str, dict[str, str]] | None:
-        if not target_id:
-            return None
-        tid = engine.state_theme(post_state)
-        pre_target = engine.get_player(pre_state, target_id)
-        post_target = engine.get_player(post_state, target_id)
-        pre_actor = engine.get_player(pre_state, actor_id)
-        post_actor = engine.get_player(post_state, actor_id)
-
-        if card_id in ("investigators", "cultists"):
-            target_out = pre_target["active"] and not post_target["active"]
-            target_immune_hit = pre_target["elimination_immune"] and any(
-                "安然无恙" in e["text"] or "immunity" in e["text"].lower()
-                for e in post_state["public_log"][len(pre_state["public_log"]) :]
-            )
-            if target_immune_hit:
-                return {target_id: {"kind": "secret", "text": "✦ 有把柄免疫！"}}
-            return {
-                target_id: {"kind": "yes", "text": "💥 猜中了！"}
-                if target_out
-                else {"kind": "no", "text": "💨 没猜中！"}
-            }
-
-        if card_id in ("the_fed", "nightgaunt"):
-            if actor_id == "human" and pre_target["hand"]:
-                rc = engine.card_info(pre_target["hand"][0], tid)
-                tag = "内卷卡" if rc["is_insane"] else "普通卡"
-                return {
-                    target_id: {
-                        "kind": "card-other_world" if rc["is_insane"] else "card-arkham",
-                        "text": f"🃏 {rc['value']}: {rc['name']} ({tag})",
-                    }
-                }
-            return {target_id: {"kind": "secret", "text": "👀 已被偷看！"}}
-
-        if card_id == "deep_one" and mode == "insane":
-            if pre_target["active"] and not post_target["active"]:
-                return {target_id: {"kind": "yes", "text": "💥 被卷出局！"}}
-            return None
-
-        if card_id in ("the_boxer", "deep_one"):
-            if actor_id == "human" or target_id == "human":
-                opp_id = target_id if actor_id == "human" else actor_id
-                pre_opp = engine.get_player(pre_state, opp_id)
-                if pre_opp["hand"]:
-                    rc = engine.card_info(pre_opp["hand"][0], tid)
-                    tag = "内卷卡" if rc["is_insane"] else "普通卡"
-                    return {
-                        opp_id: {
-                            "kind": "card-other_world" if rc["is_insane"] else "card-arkham",
-                            "text": f"🃏 {rc['value']}: {rc['name']} ({tag})",
-                        }
-                    }
-            target_lost = pre_target["active"] and not post_target["active"]
-            actor_lost = pre_actor["active"] and not post_actor["active"]
-            if target_lost and post_target["discards"]:
-                rc = engine.card_info(post_target["discards"][-1], tid)
-                return {
-                    target_id: {
-                        "kind": "card-other_world" if rc["is_insane"] else "card-arkham",
-                        "text": f"🃏 {rc['value']}: {rc['name']} (出局)",
-                    }
-                }
-            if actor_lost and post_actor["discards"]:
-                rc = engine.card_info(post_actor["discards"][-1], tid)
-                return {
-                    actor_id: {
-                        "kind": "card-other_world" if rc["is_insane"] else "card-arkham",
-                        "text": f"🃏 {rc['value']}: {rc['name']} (出局)",
-                    }
-                }
-            return {target_id: {"kind": "secret", "text": "🤝 平局！"}}
-
-        return None
+            pre_state = copy.deepcopy(state)
+            res = engine.start_turn(state)
+            self.session.commit_state(state)
+            beats = presentation.project_turn_start_beats(pre_state, state, res.get("events") or [])
+            await self._play_beats(beats)
 
     async def _apply_move_paced(
         self,
@@ -496,171 +185,18 @@ class RefereeController:
         player_id: str,
         move: dict[str, Any],
     ) -> dict[str, Any]:
-        """Validate & apply a move with clean visual beats: Play -> Target -> Resolve -> Next."""
-        if state["phase"] != "awaiting_move":
-            res = engine.apply_move(state, player_id, move)
-            if not res.get("ok"):
-                return res
-            is_end = state["phase"] in ("round_over", "match_over")
-            self._publish_beat(
-                state,
-                {"interactive": False, "hide_result_overlay": False},
-                commit=True,
-            )
-            if not is_end:
-                await self._pause(1.8)
-                await self._advance_until_input_paced(state)
-            return res
-
-        # Pre-validate on a clone so illegal moves never publish bogus beats
-        check_state = copy.deepcopy(state)
-        check_res = engine.apply_move(check_state, player_id, move)
-        if not check_res.get("ok"):
-            return check_res
-
-        tid = engine.state_theme(state)
-        card_id = move["card_id"]
-        mode = move.get("mode", "sane")
-        target_id = move.get("target")
-        guess = move.get("guess")
-
-        legal = engine.compute_legal_moves(state, player_id)
-        matched = [m for m in legal if m["card_id"] == card_id and m["mode"] == mode]
-        if matched and not matched[0]["valid_targets"]:
-            target_id = None
-
-        c_info = engine.card_info(card_id, tid)
-        actor = engine.get_player(state, player_id)
-
-        # Beat 5: Card Played (card moves from hand to discard; target NOT highlighted yet)
-        play_preview = copy.deepcopy(state)
-        p_actor = engine.get_player(play_preview, player_id)
-        p_actor["hand"].remove(card_id)
-        p_actor["discards"].append(card_id)
-        play_line = f"{actor['name']} 打出 {c_info['name']} ({c_info['value']})"
-        play_preview["status_banner"] = f"{play_line}..."
-        self._publish_beat(
-            play_preview,
-            {
-                "interactive": False,
-                "hide_result_overlay": True,
-                "active_actor_id": player_id,
-                "target_highlight_id": None,
-                "turn_ribbon": "★ 行动中",
-                "spotlight": {"tag": "打出卡牌", "text": f"{play_line}...", "card": c_info},
-            },
-        )
-        await self._pause(1.6)
-
-        # Beat 6: Target Highlighted + Ask Dialog Bubble (if targeted)
-        if target_id:
-            target_player = engine.get_player(state, target_id)
-            ask_dialogs = self._build_ask_dialogs(player_id, card_id, mode, guess)
-            target_line = f"{actor['name']} 对 {target_player['name']} 打出 {c_info['name']} ({c_info['value']})..."
-            play_preview["status_banner"] = target_line
-            self._publish_beat(
-                play_preview,
-                {
-                    "interactive": False,
-                    "hide_result_overlay": True,
-                    "active_actor_id": player_id,
-                    "target_highlight_id": target_id,
-                    "turn_ribbon": "★ 行动中",
-                    "seat_dialogs": ask_dialogs,
-                    "spotlight": {
-                        "tag": f"{actor['name']} → {target_player['name']}",
-                        "text": target_line,
-                        "card": c_info,
-                    },
-                },
-            )
-            await self._pause(2.0)
-
-        # Beat 7: Resolution (apply real engine state)
+        """Validate & apply a move via engine.apply_move() and animate the emitted events."""
         pre_state = copy.deepcopy(state)
-        pre_log_len = len(state["public_log"])
         res = engine.apply_move(state, player_id, move)
-        new_logs = state["public_log"][pre_log_len:]
-        had_elim = any(e["kind"] == "elimination" for e in new_logs)
-        is_end = state["phase"] in ("round_over", "match_over")
-        res_dialogs = self._build_resolution_dialogs(pre_state, state, player_id, target_id, card_id, mode)
-
-        # Show resolution beat BEFORE revealing Round Over tokens/overlay or next player!
-        res_preview = copy.deepcopy(state)
-        if is_end:
-            for p_cur in res_preview["players"]:
-                p_pre = engine.get_player(pre_state, p_cur["id"])
-                p_cur["sane_tokens"] = p_pre["sane_tokens"]
-                p_cur["insane_tokens"] = p_pre["insane_tokens"]
-        # Pick the primary resolution log entry for spotlight
-        res_log = next((e for e in reversed(new_logs) if e["kind"] in ("elimination", "action")), None)
-        res_text = res_log["text"] if res_log else play_line
-        swap_pair = (
-            [player_id, target_id]
-            if card_id in ("the_sailor", "randall_tillinghast") and mode == "sane" and target_id and target_id != player_id
-            else None
-        )
-        deck_to_discard_target = (
-            target_id
-            if (card_id == "tommy_gun" or (card_id == "rlyeh" and mode == "sane")) and target_id
-            else None
-        )
-        forced_redraw_target = None
-        redraw_from_aside = False
-        if (card_id == "the_musician" or (card_id == "stowaway" and mode == "sane")) and target_id:
-            t_post = engine.get_player(state, target_id)
-            if t_post["active"] and len(t_post["hand"]) >= 1:
-                forced_redraw_target = target_id
-                redraw_from_aside = len(state["deck"]) == len(pre_state["deck"])
-
-        self._publish_beat(
-            res_preview,
-            {
-                "interactive": False,
-                "hide_result_overlay": True,
-                "active_actor_id": player_id,
-                "target_highlight_id": target_id,
-                "turn_ribbon": "★ 行动中",
-                "seat_dialogs": res_dialogs,
-                "swap_pair": swap_pair,
-                "deck_to_discard_target": deck_to_discard_target,
-                "forced_redraw_target": forced_redraw_target,
-                "redraw_from_aside": redraw_from_aside,
-                "spotlight": {
-                    "tag": "出局！" if had_elim else "结算结果",
-                    "text": res_text,
-                    "card": c_info,
-                    "is_elim": had_elim,
-                },
-            },
-            commit=False,
-        )
-        # Beat 7 resolution preview (do NOT overwrite committed_state with preview!)
-        await self._pause(2.8 if had_elim else 2.0)
-
-        if is_end:
-            self._publish_beat(
-                state,
-                {"interactive": False, "hide_result_overlay": False},
-                commit=True,
-            )
+        if not res.get("ok"):
             return res
+        self.session.commit_state(state)
 
-        if res.get("extra_turn") or res.get("needs_followup"):
-            cur = state["players"][state["current_player_idx"]]
-            self._publish_beat(
-                state,
-                {
-                    "interactive": bool(cur["is_human"]),
-                    "hide_result_overlay": False,
-                    "turn_ribbon": "★ 轮到你了" if cur["is_human"] else "★ 行动中",
-                },
-                commit=True,
-            )
-            return res
+        beats = presentation.project_move_beats(pre_state, state, res.get("events") or [])
+        await self._play_beats(beats)
 
-        # Beat 8: Advance to next player!
-        await self._advance_until_input_paced(state)
+        if state["phase"] == "turn_start":
+            await self._advance_until_input_paced(state)
         return res
 
     async def drive_cpu_turns(self) -> dict[str, Any]:
@@ -679,15 +215,16 @@ class RefereeController:
             cpu_id = resp["current_player_id"]
             cpu_player = engine.get_player(state, cpu_id)
 
-            # Beat 4: Show "Thinking..." BEFORE calling the model!
-            state["status_banner"] = themes.t(self.theme_id, "cpu_thinking_banner", name=cpu_player["name"])
+            # Show "Thinking..." before calling the model (keep live state untouched by using a preview banner)
+            think_preview = copy.deepcopy(state)
+            think_preview["status_banner"] = themes.t(self.theme_id, "cpu_thinking_banner", name=cpu_player["name"])
             self._publish_beat(
-                state,
+                think_preview,
                 {
                     "interactive": False,
                     "hide_result_overlay": True,
                     "active_actor_id": cpu_id,
-                    "turn_ribbon": "💭 思考中...",
+                    "turn_ribbon": themes.t(self.theme_id, "beat_ribbon_thinking"),
                 },
             )
             t0 = time.monotonic()
@@ -707,7 +244,7 @@ class RefereeController:
 
             resp = engine._build_step_response(state)
 
-        # Ensure authoritative state is committed whenever we stop waiting for human input
+        # Commit authoritative state whenever stopping for human input or round/match end
         if state["phase"] in (
             "awaiting_move",
             "awaiting_rlyeh_decision",
@@ -722,7 +259,8 @@ class RefereeController:
                 {
                     "interactive": bool(cur["is_human"]) and not is_end,
                     "hide_result_overlay": False,
-                    "turn_ribbon": "★ 轮到你了" if (cur["is_human"] and not is_end) else None,
+                    "active_actor_id": cur["id"] if not is_end else None,
+                    "turn_ribbon": themes.t(self.theme_id, "beat_ribbon_your_turn") if (cur["is_human"] and not is_end) else None,
                 },
                 commit=True,
             )
