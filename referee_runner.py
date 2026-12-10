@@ -325,7 +325,7 @@ class RefereeController:
                     state["phase"] = "turn_start"
                     next_p = state["players"][state["current_player_idx"]]
                     state["status_banner"] = themes.t(tid, "sanity_fail_banner", name=player["name"], next_name=next_p["name"])
-                    self._save(state)
+                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
                     continue
                 elif revealed_other_world and player["elimination_immune"]:
                     engine.add_log(
