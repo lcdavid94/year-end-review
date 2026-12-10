@@ -58,9 +58,14 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
             if not HUMAN_VIEW_PATH.exists():
                 view = init_lobby_view()
             else:
-                try:
-                    view = json.loads(HUMAN_VIEW_PATH.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
+                view = None
+                for _ in range(8):
+                    try:
+                        view = json.loads(HUMAN_VIEW_PATH.read_text(encoding="utf-8"))
+                        break
+                    except (json.JSONDecodeError, OSError):
+                        time.sleep(0.015)
+                if view is None:
                     view = {"phase": "loading", "status_banner": "Syncing table state..."}
             self._send_json(view)
             return

@@ -169,21 +169,24 @@ body {
 
 .flying-card {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 58px;
-  height: 82px;
+  height: 76px;
   border-radius: 6px;
   border: 1.5px solid var(--gold);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.65);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 4px;
-  font-size: 0.68rem;
+  padding: 4px 6px;
+  font-size: 0.64rem;
   text-align: center;
   font-weight: 700;
-  transition: transform 0.7s cubic-bezier(0.22, 0.9, 0.3, 1), opacity 0.7s ease;
-  will-change: transform, opacity;
+  opacity: 1;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
 .flying-card.back {
   background: repeating-linear-gradient(135deg, #13252d, #13252d 5px, #19313b 5px, #19313b 10px);
@@ -209,23 +212,34 @@ body {
   position: relative;
 }
 
-/* Top Row: Corner Deck Dock + Top Seat + Spacer */
+/* Top-Right Corner Actions on Felt Table (Round Over / Match Over) */
+.table-corner-actions {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Top Row: Centered Top Seat */
 .table-top-row {
-  display: grid;
-  grid-template-columns: 225px 1fr 225px;
-  gap: 12px;
+  display: flex;
+  justify-content: center;
   align-items: start;
 }
 
-.corner-deck-dock {
-  background: rgba(8, 15, 18, 0.72);
-  border: 1px solid rgba(217, 180, 74, 0.32);
-  border-radius: 12px;
-  padding: 8px 10px;
+.center-deck-dock {
+  background: rgba(8, 15, 18, 0.78);
+  border: 1px solid rgba(217, 180, 74, 0.36);
+  border-radius: 14px;
+  padding: 10px 16px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
 }
 
 .round-pill {
@@ -749,9 +763,12 @@ body {
 .felt-focal {
   display: flex;
   flex-direction: column;
-  align-items: stretch;
+  align-items: center;
   justify-content: center;
   gap: 8px;
+}
+.felt-focal .center-overlay {
+  width: 100%;
 }
 
 .felt-discard-zone {
@@ -927,8 +944,7 @@ body {
 .table-discard-card .td-name { font-size: 0.6rem; color: #e8f2f0; margin-top: 2px; line-height: 1.1; }
 .table-discard-card.other_world .td-name { color: #ffd0e0; }
 .table-discard-card.new-discard {
-  animation: cardPopIn 0.5s cubic-bezier(0.2, 1.1, 0.3, 1);
-  box-shadow: 0 0 12px rgba(217, 180, 74, 0.65);
+  box-shadow: 0 0 10px rgba(217, 180, 74, 0.55);
   border-color: var(--gold);
 }
 
@@ -1204,6 +1220,37 @@ body {
 }
 .note-card-chip.other_world { border-color: var(--insane); background: rgba(168, 55, 93, 0.18); }
 .note-card-owner { color: var(--muted); font-size: 0.7rem; }
+
+.result-modal-content {
+  width: min(560px, 92vw);
+  border: 1.5px solid var(--gold);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+}
+.result-modal-body {
+  padding: 16px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.result-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+.result-modal-header h3 {
+  margin: 0;
+  color: var(--gold);
+  font-size: 1.04rem;
+}
+.result-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
 
 /* Modal */
 .modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; }

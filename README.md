@@ -1,32 +1,46 @@
-# 《年终述职》 — AI 职场生存推理卡牌游戏
+# 《年终述职》（Year-End Review）— 27-Card Workplace Deduction Game
 
-年底了，部门里只剩一个 **S 绩效名额**，还有人传公司要裁员。每个人手里那张牌，就是你眼下的靠山或筹码；一局结束时，谁的靠山最硬，谁就赢下这一局。
+A standalone, 100% offline browser card game for 1 human player + 3 local PyTorch neural-network CPU opponents. Zero API keys, zero cloud dependencies.
 
-- **清醒标记（2 枚获胜）**：准点下班，还拿到了好绩效
-- **疯狂标记（3 枚获胜）**：升职加薪了，人也头秃了
-- **内卷卡（异界卡）**：熬夜、内卷、甩锅——效果更强，但也离“卷疯了”更近
-- **半夜看群（理智检定）**：当你弃牌区里有内卷卡时，每回合开始都要半夜看工作群，翻到内卷卡即崩溃出局
+## Quick Start
 
-## 架构概览
-
-```text
-Browser Web UI (static/) <--> server.py <--> referee_workflow.py (Python + engine.py) <--> 3 个隔离的 AI 对手
+```bash
+python play_offline.py
 ```
 
-- **纯 Python 确定性裁判（`engine.py` + `referee_runner.py` + `referee_workflow.py`）**：所有 27 张卡牌规则、合法操作校验、发牌与结算全部由确定性 Python 引擎执行，不会卡死、不会乱算规则。
-- **真正隐藏信息**：`server.py` 仅读取 `state/human_view.json`；每个 AI 同事（`张阿姨`、`李哥`、`赵总`）运行在独立的只读对话中，只看得到公开弃牌区、自己的手牌和自己的秘密情报。
-- **可玩性特性**：
-  - 16-bit 像素风状态头像与标记槽（清醒 / 疯狂 / 出局）
-  - 防剧透分步动画回放（出牌 → 指定目标与对话气泡 → 结算 → 逐张半夜看群 → 下一位摸牌）
-  - 右下角玩家视角记牌器（自动扣除弃牌区与你的手牌）
-  - 大厅可自由开关 AI 台词（聊天）、切换半夜看群翻牌方式、自定义人设与模型
+This starts the local web server and background referee at `http://127.0.0.1:8765` and opens your browser automatically. Use `--no-browser` to skip auto-opening.
 
-## 运行单元测试
+## Features
 
-```powershell
+- **27-card workplace satire deck**:
+  - **Sane tokens (2 to win)**: `清醒标记` — leave on time and still get a great review
+  - **Insane tokens (3 to win)**: `疯狂标记` — promoted, but lost your hair
+  - **Sanity Check (`半夜看群`)**: Insane players flip 1 deck card per Other World card in their discard at turn start; flipping an Other World card eliminates them
+- **3 local PyTorch PPO difficulty levels** (CPU inference, <1ms per move):
+  - `nn_easy` (`models/ppo_easy.pt`) — default
+  - `nn_medium` (`models/ppo_medium.pt`)
+  - `nn_hard` (`models/ppo_hard.pt`)
+- **Backend-driven step-by-step pacing**: smooth solid card animations, sanity check reveals, target highlights, speech bubbles, modal result overlay, and live human-view card counter.
+
+## Project Structure
+
+- [play_offline.py](play_offline.py) — Single-command launcher (HTTP server + referee thread + local NN bots)
+- [server.py](server.py) — Local HTTP server serving `static/` and `/api/*`
+- [engine.py](engine.py) — Deterministic 27-card rules engine & leak-proof player views
+- [referee_runner.py](referee_runner.py) — Async referee controller with backend-driven beat pacing
+- [themes.py](themes.py) & [themes/zh.json](themes/zh.json) — Chinese workplace card catalog & UI strings
+- [rl/](rl/) — PyTorch MLP + PPO self-play environment, observation encoder, trainer (`rl/train_ppo.py`), and CPU inference wrapper (`rl/nn_agent.py`)
+- [static/](static/) — Web UI (`index.html`, `styles.css`, `app.js`, `img/`)
+- [tests/](tests/) — Unit test suite
+
+## Running Tests
+
+```bash
 python -m unittest discover -s tests -v
 ```
 
-## 快速开局（Antigravity）
+## Retraining the Local AI (Optional)
 
-在工作区对话中直接说 **“开始一局”** 或 **“play”**，即可通过 `.agents/skills/play-year-end-review/SKILL.md` 启动本地服务器（`http://127.0.0.1:8765`）与 Python 裁判工作流。
+```bash
+python rl/train_ppo.py --iters 100 --steps 4096
+```

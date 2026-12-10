@@ -17,15 +17,8 @@ let selectedTarget = null;
 let selectedGuess = null;
 let lastHandRenderKey = "";
 
-// Synchronized Step-by-Step Playback Queue (2.2s normal, 3.2s pause on eliminations!)
-const STEP_INTERVAL_MS = 2200;
-const ELIM_PAUSE_MS = 3200;
-let stepQueue = []; // array of { state, hideResultOverlay, focusLogSeq, targetHighlightId, spotlightOverride, turnRibbonOverride, pauseMs }
-let stepDrainTimer = null;
-let lastStepRenderAt = 0;
-let lastStepPauseMs = STEP_INTERVAL_MS;
 let prevRenderedLogSeq = 0;
-let lastQueuedState = null;
+let resultModalDismissedKey = null;
 
 function getActiveThemeId() {
   const showLobby = forceLobby || !currentState || currentState.phase === "lobby";
@@ -98,11 +91,6 @@ function applyThemeStaticUI(force = false) {
   setText("label-sanity-mode", ui("label_sanity_mode"));
   setText("opt-sanity-one", ui("sanity_one_by_one"));
   setText("opt-sanity-all", ui("sanity_all_at_once"));
-  setText("label-banter-mode", ui("label_banter_mode"));
-  setText("opt-banter-on", ui("banter_on"));
-  setText("opt-banter-off", ui("banter_off"));
-  const modelHint = document.getElementById("model-hint");
-  if (modelHint) modelHint.innerHTML = ui("model_hint_html");
   setText("section-cpus", ui("section_cpus"));
   const startBtn = document.getElementById("btn-start-match");
   if (startBtn && !startBtn.disabled) startBtn.textContent = ui("btn_start_match");
@@ -142,10 +130,9 @@ function renderLobby(state, forceResetDefaults = false) {
 
   const defaults = meta.default_cpus || (state && state.default_cpus) || [];
   const modelOptions = [
-    { value: "inherit", label: ui("model_inherit") },
-    { value: "flash_lite", label: ui("model_flash_lite") },
-    { value: "flash", label: ui("model_flash") },
-    { value: "pro", label: ui("model_pro") },
+    { value: "nn_easy", label: ui("model_nn_easy") },
+    { value: "nn_medium", label: ui("model_nn_medium") },
+    { value: "nn_hard", label: ui("model_nn_hard") },
   ];
   const isZh = isZhTheme();
 
@@ -154,7 +141,7 @@ function renderLobby(state, forceResetDefaults = false) {
       const modelOpts = modelOptions
         .map(
           (m) =>
-            `<option value="${m.value}" ${m.value === (cpu.model || "flash") ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+            `<option value="${m.value}" ${m.value === (cpu.model || "nn_easy") ? "selected" : ""}>${escapeHtml(m.label)}</option>`
         )
         .join("");
       return `
@@ -165,12 +152,8 @@ function renderLobby(state, forceResetDefaults = false) {
             <input type="text" class="cpu-name" value="${escapeHtml(cpu.name)}" placeholder="${escapeHtml(ui("cpu_name_placeholder"))}" maxlength="28" />
           </div>
           <div class="form-group">
-            <label>${isZh ? "AI 模型" : "Agent Model"}</label>
+            <label>${isZh ? "AI 难度" : "AI Difficulty"}</label>
             <select class="cpu-model">${modelOpts}</select>
-          </div>
-          <div class="form-group">
-            <label>${isZh ? "人设 / 打法风格" : "Personality / Playstyle"}</label>
-            <textarea class="cpu-personality" rows="2" placeholder="${escapeHtml(ui("cpu_persona_placeholder"))}">${escapeHtml(cpu.personality)}</textarea>
           </div>
         </div>
       `;
@@ -225,42 +208,66 @@ function renderTokens(sane, insane) {
           <span title="${escapeHtml(ui("token_insane_title", { n: insane }))}">${escapeHtml(ui("token_insane_label"))} <strong style="color:#ff99ba">${iDots}</strong></span>`;
 }
 
-/* Flying Card Animation between two DOM elements inside #table-stage */
-function animateCardFlight(fromEl, toEl, cardInfo = null) {
+/* Smooth Solid Card Flight Animation (no fade — slides cleanly into the destination card slot) */
+function animateCardFlight(fromEl, toEl, cardInfo = null, hideTargetDuringFlight = false, delayMs = 0) {
   const stage = document.getElementById("table-stage");
   const fx = document.getElementById("fx-layer");
   if (!stage || !fx || !fromEl || !toEl) return;
 
-  const sRect = stage.getBoundingClientRect();
-  const fRect = fromEl.getBoundingClientRect();
-  const tRect = toEl.getBoundingClientRect();
-  if (!fRect.width || !tRect.width) return;
-
-  const startX = fRect.left + fRect.width / 2 - sRect.left - 29;
-  const startY = fRect.top + fRect.height / 2 - sRect.top - 41;
-  const endX = tRect.left + tRect.width / 2 - sRect.left - 29;
-  const endY = tRect.top + tRect.height / 2 - sRect.top - 41;
-
-  const el = document.createElement("div");
-  if (cardInfo) {
-    el.className = `flying-card ${cardInfo.type || "arkham"}`;
-    el.innerHTML = `<div style="font-size:1rem;color:var(--gold)">${cardInfo.value}</div><div>${escapeHtml(cardInfo.name)}</div>`;
-  } else {
-    el.className = "flying-card back";
-    el.textContent = "✦";
+  if (hideTargetDuringFlight) {
+    toEl.style.visibility = "hidden";
   }
-  el.style.transform = `translate(${startX}px, ${startY}px) scale(0.9)`;
-  el.style.opacity = "0.95";
-  fx.appendChild(el);
 
-  requestAnimationFrame(() => {
+  const launch = () => {
+    const sRect = stage.getBoundingClientRect();
+    const fRect = fromEl.getBoundingClientRect();
+    const tRect = toEl.getBoundingClientRect();
+    if (!fRect.width || !tRect.width) {
+      if (hideTargetDuringFlight) toEl.style.visibility = "";
+      return;
+    }
+
+    const cardW = hideTargetDuringFlight ? Math.max(36, Math.min(tRect.width, 96)) : 54;
+    const cardH = hideTargetDuringFlight ? Math.max(44, Math.min(tRect.height, 110)) : 72;
+
+    const startX = fRect.left + fRect.width / 2 - sRect.left - cardW / 2;
+    const startY = fRect.top + fRect.height / 2 - sRect.top - cardH / 2;
+    const endX = tRect.left + tRect.width / 2 - sRect.left - cardW / 2;
+    const endY = tRect.top + tRect.height / 2 - sRect.top - cardH / 2;
+
+    const el = document.createElement("div");
+    el.style.width = `${cardW}px`;
+    el.style.height = `${cardH}px`;
+    if (cardInfo) {
+      el.className = `flying-card ${cardInfo.type || "arkham"}`;
+      el.innerHTML = `<div style="font-size:0.9rem;color:var(--gold);line-height:1">${cardInfo.value}</div><div style="margin-top:2px;line-height:1.1">${escapeHtml(cardInfo.name)}</div>`;
+    } else {
+      el.className = "flying-card back";
+      el.textContent = "✦";
+    }
+
+    el.style.transform = `translate3d(${startX}px, ${startY}px, 0)`;
+    fx.appendChild(el);
+
+    // Force layout so the initial transform is committed before sliding to destination
+    el.getBoundingClientRect();
     requestAnimationFrame(() => {
-      el.style.transform = `translate(${endX}px, ${endY}px) scale(1.05)`;
-      el.style.opacity = "0";
+      el.style.transform = `translate3d(${endX}px, ${endY}px, 0)`;
     });
-  });
 
-  setTimeout(() => el.remove(), 750);
+    setTimeout(() => {
+      if (hideTargetDuringFlight) {
+        toEl.style.visibility = "";
+      }
+      el.remove();
+    }, 440);
+  };
+
+  if (delayMs > 0) {
+    setTimeout(launch, delayMs);
+  } else {
+    launch();
+  }
 }
 
 function getSeatElement(playerId) {
@@ -268,36 +275,98 @@ function getSeatElement(playerId) {
   return document.getElementById(`seat-${playerId}`);
 }
 
+function getPlayerHandAnchor(playerId) {
+  if (playerId === "human") {
+    return document.getElementById("human-hand") || document.getElementById("human-area");
+  }
+  const seat = document.getElementById(`seat-${playerId}`);
+  return (seat && seat.querySelector(".opp-cards-fan")) || seat;
+}
+
+function getPlayerHandCardSlot(playerId) {
+  if (playerId === "human") {
+    const handCards = document.querySelectorAll("#human-hand .game-card");
+    if (handCards.length) return { el: handCards[handCards.length - 1], isCardSlot: true };
+    return { el: getPlayerHandAnchor("human"), isCardSlot: false };
+  }
+  const seat = document.getElementById(`seat-${playerId}`);
+  const backs = seat ? seat.querySelectorAll(".mini-card-back") : [];
+  if (backs.length) return { el: backs[backs.length - 1], isCardSlot: true };
+  return { el: getPlayerHandAnchor(playerId), isCardSlot: false };
+}
+
 function triggerStateAnimations(prev, next) {
   if (!prev || prev.match_id !== next.match_id) return;
-  const deckEl = document.getElementById("deck-pile");
+  const deckEl = document.getElementById("deck-stack") || document.getElementById("deck-pile");
   const centerMat = document.getElementById("center-discards-grid");
 
   if (next.round > prev.round) {
     (next.players || []).forEach((p, idx) => {
-      setTimeout(() => animateCardFlight(deckEl, getSeatElement(p.id), null), idx * 120);
+      setTimeout(() => animateCardFlight(deckEl, getPlayerHandAnchor(p.id), null, false), idx * 110);
     });
     return;
   }
 
+  const swapPair = next.presentation && next.presentation.swap_pair;
+  if (Array.isArray(swapPair) && swapPair.length === 2) {
+    const [aId, bId] = swapPair;
+    const slotA = getPlayerHandCardSlot(aId);
+    const slotB = getPlayerHandCardSlot(bId);
+    if (slotA.el && slotB.el) {
+      animateCardFlight(slotA.el, slotB.el, null, slotB.isCardSlot);
+      animateCardFlight(slotB.el, slotA.el, null, slotA.isCardSlot);
+    }
+  }
+
   const prevMap = Object.fromEntries((prev.players || []).map((p) => [p.id, p]));
+  const pres = next.presentation || {};
+  const sanityCheckId = pres.sanity_check_id || null;
+  const deckToDiscardTarget = pres.deck_to_discard_target || null;
+  const forcedRedrawTarget = pres.forced_redraw_target || null;
+  const redrawFromAside = Boolean(pres.redraw_from_aside);
+
   for (const p of next.players || []) {
     const old = prevMap[p.id];
     if (!old) continue;
 
-    if ((p.discards || []).length > (old.discards || []).length) {
-      const newest = p.discards[p.discards.length - 1];
+    const oldDiscardsLen = (old.discards || []).length;
+    const newDiscardsLen = (p.discards || []).length;
+    const addedCount = newDiscardsLen - oldDiscardsLen;
+    const isFromDeck = sanityCheckId === p.id || deckToDiscardTarget === p.id;
+
+    if (addedCount > 0) {
       const laneEl = document.getElementById(`discard-lane-${p.id}`) || centerMat;
-      animateCardFlight(getSeatElement(p.id), laneEl, newest);
+      const discardCards = laneEl ? laneEl.querySelectorAll(".table-discard-card") : [];
+      const originEl = isFromDeck ? deckEl : getPlayerHandAnchor(p.id);
+      for (let i = 0; i < addedCount; i++) {
+        const cardObj = p.discards[oldDiscardsLen + i];
+        const destIdx = oldDiscardsLen + i;
+        const destEl = discardCards[destIdx] || discardCards[discardCards.length - 1] || laneEl;
+        animateCardFlight(originEl, destEl, cardObj, Boolean(discardCards.length), i * 180);
+      }
     }
 
-    if (p.hand_count > old.hand_count) {
-      animateCardFlight(deckEl, getSeatElement(p.id), null);
+    const isForcedRedraw = forcedRedrawTarget === p.id;
+    if (p.hand_count > old.hand_count || isForcedRedraw) {
+      const slot = getPlayerHandCardSlot(p.id);
+      // On forced discard-and-redraw (Card 5), let the discard finish + pause briefly before drawing!
+      const drawDelayMs = isForcedRedraw ? 680 : 0;
+      const drawOrigin = isForcedRedraw && redrawFromAside ? (document.getElementById("aside-card") || deckEl) : deckEl;
+      animateCardFlight(drawOrigin, slot.el, null, slot.isCardSlot, drawDelayMs);
     }
   }
 }
 
-function renderOpponents(state, prev, hideResultOverlay, targetHighlightId = null, turnRibbonOverride = null, sanityCheckId = null, seatDialogs = null) {
+function renderOpponents(
+  state,
+  prev,
+  hideResultOverlay,
+  targetHighlightId = null,
+  turnRibbonOverride = null,
+  sanityCheckId = null,
+  seatDialogs = null,
+  activeActorId = null
+) {
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
   const revealAll = !hideResultOverlay && (state.phase === "round_over" || state.phase === "match_over");
 
@@ -314,19 +383,18 @@ function renderOpponents(state, prev, hideResultOverlay, targetHighlightId = nul
     const justEliminated = old && old.active && !p.active;
     const isTargeted = targetHighlightId === p.id;
     const isSanityCheck = sanityCheckId === p.id;
-    const isSelfTargeted = isTargeted && Boolean(p.is_current_turn);
+    const isCurrentActor = activeActorId ? p.id === activeActorId : Boolean(p.is_current_turn);
+    const isSelfTargeted = isTargeted && isCurrentActor;
 
     const classes = ["seat-card"];
-    const isActiveTurn = Boolean(p.is_current_turn && !revealAll && !isSanityCheck && (!isTargeted || isSelfTargeted));
+    const isActiveTurn = Boolean(isCurrentActor && !revealAll && !isSanityCheck && (!isTargeted || isSelfTargeted));
     if (isActiveTurn) classes.push("current-turn");
     if (isTargeted && !isSelfTargeted) classes.push("targeted");
     if (isSanityCheck) classes.push("sanity-check");
     if (!p.active) classes.push("eliminated");
     if (justEliminated) classes.push("just-eliminated");
 
-    const ribbonText =
-      turnRibbonOverride ||
-      (stepQueue.length === 0 ? (isZhTheme() ? "💭 思考中..." : "💭 Thinking...") : ui("turn_ribbon"));
+    const ribbonText = turnRibbonOverride || ui("turn_ribbon");
     const turnRibbon = isSanityCheck
       ? `<div class="turn-ribbon sanity-ribbon">${isZhTheme() ? "🧠 半夜看群" : "🧠 Sanity Check"}</div>`
       : isActiveTurn
@@ -364,19 +432,12 @@ function renderOpponents(state, prev, hideResultOverlay, targetHighlightId = nul
       handHtml = `<span class="muted">${escapeHtml(ui("badge_out"))}</span>`;
     }
 
-    const banterHtml = p.last_banter
-      ? `<div class="banter-bubble">"${escapeHtml(p.last_banter)}"</div>`
-      : "";
-
     slot.innerHTML = `
       <div class="${classes.join(" ")}">
         ${turnRibbon}
         ${dialogHtml}
         <div class="seat-header">
-          <div>
-            <div class="seat-name">${escapeHtml(p.name)}</div>
-            <div class="muted" style="font-size:0.7rem" title="${escapeHtml(p.personality)}">${escapeHtml(p.personality.split("—")[0].trim())}</div>
-          </div>
+          <div class="seat-name">${escapeHtml(p.name)}</div>
           <span class="seat-model">${escapeHtml(p.model)}</span>
         </div>
         <div class="badges-row">${badges.join("")}</div>
@@ -384,7 +445,6 @@ function renderOpponents(state, prev, hideResultOverlay, targetHighlightId = nul
         <div class="opp-hand-row">
           <div class="opp-cards-fan">${handHtml}</div>
         </div>
-        ${banterHtml}
       </div>
     `;
   }
@@ -418,7 +478,7 @@ function renderDeckStack(state) {
   stack.innerHTML = html;
 }
 
-function renderCenterDiscards(state, prev) {
+function renderCenterDiscards(state, prev, activeActorId = null) {
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
 
   for (const p of state.players || []) {
@@ -427,7 +487,8 @@ function renderCenterDiscards(state, prev) {
 
     const old = prevMap[p.id];
     const prevLen = old && prev && prev.round === state.round ? (old.discards || []).length : (p.discards || []).length;
-    zone.classList.toggle("active-lane", Boolean(p.is_current_turn));
+    const isCurrentActor = activeActorId ? p.id === activeActorId : Boolean(p.is_current_turn);
+    zone.classList.toggle("active-lane", isCurrentActor);
 
     const cardsHtml =
       p.discards && p.discards.length
@@ -450,88 +511,6 @@ function renderCenterDiscards(state, prev) {
       <div class="discard-cards-row">${cardsHtml}</div>
     `;
   }
-}
-
-function renderActionSpotlight(state, prev, focusLogSeq, spotlightOverride = null) {
-  const spot = document.getElementById("action-spotlight");
-  if (!spot) return;
-
-  if (spotlightOverride) {
-    const cardHtml = spotlightOverride.card
-      ? `<div class="spotlight-card ${spotlightOverride.card.type}"><span class="sv">${spotlightOverride.card.value}</span><span class="sn">${escapeHtml(spotlightOverride.card.name)}</span></div>`
-      : "";
-    spot.className = "action-spotlight";
-    spot.innerHTML = `
-      ${cardHtml}
-      <div>
-        <div class="spotlight-tag">${escapeHtml(spotlightOverride.tag || "Card Played")}</div>
-        <div class="spotlight-text">${escapeHtml(spotlightOverride.text)}</div>
-      </div>
-    `;
-    return;
-  }
-
-  const logs = state.public_log || [];
-  let entry = null;
-  if (focusLogSeq) {
-    entry = logs.find((e) => e.seq === focusLogSeq) || null;
-  }
-  if (!entry) {
-    // Pick the most recent non-banter entry
-    for (let i = logs.length - 1; i >= 0; i--) {
-      if (logs[i].kind !== "banter") {
-        entry = logs[i];
-        break;
-      }
-    }
-  }
-  if (!entry) {
-    spot.classList.add("hidden");
-    return;
-  }
-
-  // Find newest discarded card by entry.actor if available
-  let playedCard = null;
-  if (entry.actor) {
-    const actor = (state.players || []).find((p) => p.id === entry.actor);
-    if (actor && actor.discards && actor.discards.length) {
-      playedCard = actor.discards[actor.discards.length - 1];
-    }
-  }
-
-  const isElim = entry.kind === "elimination" || entry.kind === "sanity_fail";
-  const tagMap = isZhTheme()
-    ? {
-        action: "最新出牌",
-        elimination: "出局！",
-        sanity_fail: "半夜看群崩溃！",
-        sanity_pass: "半夜看群通过",
-        round_end: "本局结束",
-        match_end: "整场结束",
-        system: "牌桌动态",
-      }
-    : {
-        action: "Latest Play",
-        elimination: "Elimination!",
-        sanity_fail: "Sanity Check Failed!",
-        sanity_pass: "Sanity Check Passed",
-        round_end: "Round Complete",
-        match_end: "Match Over",
-        system: "Table Update",
-      };
-  const tag = tagMap[entry.kind] || (isZhTheme() ? "行动" : "Action");
-  const cardHtml = playedCard
-    ? `<div class="spotlight-card ${playedCard.type}"><span class="sv">${playedCard.value}</span><span class="sn">${escapeHtml(playedCard.name)}</span></div>`
-    : "";
-
-  spot.className = `action-spotlight${isElim ? " elim" : ""}`;
-  spot.innerHTML = `
-    ${cardHtml}
-    <div>
-      <div class="spotlight-tag">${escapeHtml(tag)}</div>
-      <div class="spotlight-text">${escapeHtml(entry.text)}</div>
-    </div>
-  `;
 }
 
 function renderTableCenter(state, prev, stepMeta) {
@@ -559,9 +538,8 @@ function renderTableCenter(state, prev, stepMeta) {
     rlyehBox.classList.add("hidden");
   }
 
-  // Center Action Spotlight & Center Discards Mat
-  renderActionSpotlight(state, prev, stepMeta && stepMeta.focusLogSeq, stepMeta && stepMeta.spotlightOverride);
-  renderCenterDiscards(state, prev);
+  // Center Discards Mat
+  renderCenterDiscards(state, prev, stepMeta && stepMeta.activeActorId);
 
   // Private notes
   const notesEl = document.getElementById("private-notes-list");
@@ -588,18 +566,27 @@ function renderTableCenter(state, prev, stepMeta) {
         .join("")
     : `<div class="muted">${escapeHtml(ui("notes_empty"))}</div>`;
 
-  // Public log (synced up to focusLogSeq if stepping through multi-event snapshot)
-  renderPublicLogDom(state, stepMeta && stepMeta.focusLogSeq);
+  // Public log
+  renderPublicLogDom(state);
 
   // Bottom-right Card Counter (strictly from human's view: excludes public discards & your own hand)
   renderCardCounter(state);
 
-  // Result panel (round_over / match_over)
+  // Result modal overlay & top-right corner actions (round_over / match_over)
+  const resModal = document.getElementById("result-modal");
   const resPanel = document.getElementById("result-panel");
-  if (!hideResultOverlay && (state.phase === "round_over" || state.phase === "match_over") && state.round_result) {
+  const cornerActions = document.getElementById("table-corner-actions");
+  const showEndResult =
+    !hideResultOverlay &&
+    (state.phase === "round_over" || state.phase === "match_over") &&
+    Boolean(state.round_result);
+
+  if (showEndResult) {
     const rr = state.round_result;
     const isMatch = state.phase === "match_over";
     const isZh = isZhTheme();
+    const resultKey = `${state.match_id}:${state.round}:${state.phase}`;
+
     const showdownHtml = (rr.showdown || [])
       .map((s) => {
         const isWin = (rr.winner_ids || []).includes(s.id);
@@ -617,44 +604,100 @@ function renderTableCenter(state, prev, stepMeta) {
       })
       .join("");
 
-    const actionBtn = isMatch
-      ? `<button class="btn btn-primary" id="btn-result-new-game">${escapeHtml(ui("btn_play_again"))}</button>`
-      : `<button class="btn btn-primary" id="btn-next-round" ${pendingSubmission ? "disabled" : ""}>${escapeHtml(ui("btn_next_round"))}</button>`;
+    const dismissLabel = isZh ? "查看牌桌" : "View Table";
+    const showResultLabel = isZh ? "查看结算" : "Show Result";
+    const primaryLabel = isMatch ? ui("btn_play_again") : ui("btn_next_round");
 
-    resPanel.classList.remove("hidden");
+    const triggerNextRound = async () => {
+      if (pendingSubmission) return;
+      pendingSubmission = true;
+      document.querySelectorAll(".js-next-round-btn").forEach((b) => {
+        b.disabled = true;
+        b.textContent = ui("dealing_next");
+      });
+      await postJson("/api/next-round", {});
+    };
+
+    const triggerPlayAgain = () => {
+      resultModalDismissedKey = null;
+      if (resModal) resModal.classList.add("hidden");
+      forceLobby = true;
+      applyThemeStaticUI(true);
+      renderLobby(currentState || {}, false);
+      updateVisibility();
+    };
+
+    const dismissResultModal = () => {
+      resultModalDismissedKey = resultKey;
+      if (resModal) resModal.classList.add("hidden");
+    };
+
     const heading = isMatch ? ui("match_over_title") : ui("round_over_title", { round: rr.round });
+    const primaryModalBtn = isMatch
+      ? `<button class="btn btn-primary" id="btn-result-new-game">${escapeHtml(primaryLabel)}</button>`
+      : `<button class="btn btn-primary js-next-round-btn" id="btn-next-round" ${pendingSubmission ? "disabled" : ""}>${escapeHtml(primaryLabel)}</button>`;
+
     resPanel.innerHTML = `
-      <h3>${escapeHtml(heading)} — ${escapeHtml(rr.reason)}</h3>
+      <div class="result-modal-header">
+        <h3>${escapeHtml(heading)} — ${escapeHtml(rr.reason)}</h3>
+        <button class="btn btn-ghost" id="btn-close-result" title="${escapeHtml(dismissLabel)}">✕</button>
+      </div>
       <div>${escapeHtml(ui("winner_line", { winners: (rr.winner_names || []).join(", ") }))}</div>
       <div class="showdown-grid">${showdownHtml}</div>
-      <div>${actionBtn}</div>
+      <div class="result-modal-actions">
+        <button class="btn btn-ghost" id="btn-dismiss-result">${escapeHtml(dismissLabel)}</button>
+        ${primaryModalBtn}
+      </div>
     `;
 
-    const nextBtn = document.getElementById("btn-next-round");
-    if (nextBtn) {
-      nextBtn.onclick = async () => {
-        pendingSubmission = true;
-        nextBtn.disabled = true;
-        nextBtn.textContent = ui("dealing_next");
-        await postJson("/api/next-round", {});
-      };
+    if (resModal) {
+      resModal.classList.toggle("hidden", resultModalDismissedKey === resultKey);
     }
+
+    const backdrop = document.getElementById("result-modal-backdrop");
+    if (backdrop) backdrop.onclick = dismissResultModal;
+    const closeBtn = document.getElementById("btn-close-result");
+    if (closeBtn) closeBtn.onclick = dismissResultModal;
+    const dismissBtn = document.getElementById("btn-dismiss-result");
+    if (dismissBtn) dismissBtn.onclick = dismissResultModal;
+    const nextBtn = document.getElementById("btn-next-round");
+    if (nextBtn) nextBtn.onclick = triggerNextRound;
     const newBtn = document.getElementById("btn-result-new-game");
-    if (newBtn) {
-      newBtn.onclick = () => {
-        forceLobby = true;
-        applyThemeStaticUI(true);
-        renderLobby(currentState || {}, false);
-        updateVisibility();
-      };
+    if (newBtn) newBtn.onclick = triggerPlayAgain;
+
+    if (cornerActions) {
+      const cornerPrimaryBtn = isMatch
+        ? `<button class="btn btn-primary" id="btn-corner-new-game">${escapeHtml(primaryLabel)}</button>`
+        : `<button class="btn btn-primary js-next-round-btn" id="btn-corner-next-round" ${pendingSubmission ? "disabled" : ""}>${escapeHtml(primaryLabel)}</button>`;
+      cornerActions.classList.remove("hidden");
+      cornerActions.innerHTML = `
+        <button class="btn btn-ghost" id="btn-corner-show-result">${escapeHtml(showResultLabel)}</button>
+        ${cornerPrimaryBtn}
+      `;
+      const showBtn = document.getElementById("btn-corner-show-result");
+      if (showBtn) {
+        showBtn.onclick = () => {
+          resultModalDismissedKey = null;
+          if (resModal) resModal.classList.remove("hidden");
+        };
+      }
+      const cornerNext = document.getElementById("btn-corner-next-round");
+      if (cornerNext) cornerNext.onclick = triggerNextRound;
+      const cornerNew = document.getElementById("btn-corner-new-game");
+      if (cornerNew) cornerNew.onclick = triggerPlayAgain;
     }
   } else {
-    resPanel.classList.add("hidden");
+    if (resModal) resModal.classList.add("hidden");
+    if (cornerActions) {
+      cornerActions.classList.add("hidden");
+      cornerActions.innerHTML = "";
+    }
   }
 
   // Special action panels (R'lyeh, Randall Tillinghast)
   const spPanel = document.getElementById("special-action-panel");
-  if (!hideResultOverlay && state.is_your_turn && state.phase === "awaiting_rlyeh_decision") {
+  const interactiveSpecial = Boolean(stepMeta && stepMeta.interactiveNow);
+  if (interactiveSpecial && state.phase === "awaiting_rlyeh_decision") {
     spPanel.classList.remove("hidden");
     spPanel.innerHTML = `
       <h3>${escapeHtml(ui("rlyeh_title"))}</h3>
@@ -666,7 +709,7 @@ function renderTableCenter(state, prev, stepMeta) {
     `;
     document.getElementById("btn-rlyeh-end").onclick = () => submitMove({ end_round: true });
     document.getElementById("btn-rlyeh-cont").onclick = () => submitMove({ end_round: false });
-  } else if (!hideResultOverlay && state.is_your_turn && state.phase === "awaiting_tillinghast_redistribute" && state.pending_tillinghast) {
+  } else if (interactiveSpecial && state.phase === "awaiting_tillinghast_redistribute" && state.pending_tillinghast) {
     const pt = state.pending_tillinghast;
     const targets = pt.targets || [];
     const poolCards = pt.pool_cards || [];
@@ -736,6 +779,12 @@ function renderTableCenter(state, prev, stepMeta) {
   } else {
     spPanel.classList.add("hidden");
   }
+
+  // Hide the center deck dock only while an inline special-action panel is open
+  const deckDock = document.getElementById("deck-pile");
+  if (deckDock) {
+    deckDock.classList.toggle("hidden", !spPanel.classList.contains("hidden"));
+  }
 }
 
 function renderCardCounter(state) {
@@ -785,13 +834,10 @@ function renderCardCounter(state) {
   }).join("");
 }
 
-function renderPublicLogDom(state, maxSeqFilter = null) {
+function renderPublicLogDom(state) {
   const logEl = document.getElementById("public-log");
   if (!logEl) return;
-  let logs = state.public_log || [];
-  if (maxSeqFilter) {
-    logs = logs.filter((e) => e.seq <= maxSeqFilter);
-  }
+  const logs = state.public_log || [];
   const lastSeq = logs.length ? logs[logs.length - 1].seq : 0;
   logEl.innerHTML = logs
     .map((e, idx) => {
@@ -801,739 +847,28 @@ function renderPublicLogDom(state, maxSeqFilter = null) {
     .join("");
   logEl.scrollTop = logEl.scrollHeight;
   prevRenderedLogSeq = Math.max(prevRenderedLogSeq, lastSeq);
-  updateQueueIndicator();
 }
 
-function updateQueueIndicator() {
-  const indicator = document.getElementById("log-queue-indicator");
-  if (!indicator) return;
-  if (stepQueue.length > 0) {
-    indicator.classList.remove("hidden");
-    const skipLabel = isZhTheme() ? "跳到最新" : "Show latest";
-    indicator.innerHTML = `<span>${escapeHtml(ui("queue_remaining", { n: stepQueue.length }))}</span><button class="log-skip-btn" id="btn-log-skip">${escapeHtml(skipLabel)}</button>`;
-    const skipBtn = document.getElementById("btn-log-skip");
-    if (skipBtn) skipBtn.onclick = () => flushStepQueue();
-  } else {
-    indicator.classList.add("hidden");
-    indicator.innerHTML = "";
-  }
-}
-
-function flushStepQueue() {
-  if (stepDrainTimer) {
-    clearTimeout(stepDrainTimer);
-    stepDrainTimer = null;
-  }
-  if (stepQueue.length === 0) return;
-  const latest = stepQueue[stepQueue.length - 1];
-  stepQueue = [];
-  applyStep({ state: latest.state, hideResultOverlay: false, focusLogSeq: null });
-}
-
-function scheduleStepDrain() {
-  if (stepDrainTimer || stepQueue.length === 0) return;
-  const elapsed = Date.now() - lastStepRenderAt;
-  const delay = Math.max(0, lastStepPauseMs - elapsed);
-  stepDrainTimer = setTimeout(() => {
-    stepDrainTimer = null;
-    if (stepQueue.length > 0) {
-      const next = stepQueue.shift();
-      applyStep(next);
-    }
-    if (stepQueue.length > 0) {
-      scheduleStepDrain();
-    }
-  }, delay);
-}
-
-/* Strip Sanity Check revealed cards (and Sanity Check failure elimination) from a cloned state
-   so they NEVER appear before the "🧠 Sanity Check" warning beat! */
-function stripSanityCheckFromState(stateCopy, baseState, sanityEntries) {
-  for (const se of sanityEntries) {
-    const pCopy = (stateCopy.players || []).find((p) => p.id === se.actor);
-    const pBase = (baseState.players || []).find((p) => p.id === se.actor);
-    if (!pCopy) continue;
-
-    // Count how many cards were actually flipped in the sanity check log entry
-    let flippedCount = 0;
-    const bracketMatch = se.text.match(/\[([^\]]+)\]/);
-    if (bracketMatch && bracketMatch[1] !== "no cards left" && bracketMatch[1] !== "牌堆已空") {
-      flippedCount = bracketMatch[1].split(",").length;
-    } else {
-      const m = se.text.match(/[\(（](\d+)[\)）]/);
-      flippedCount = m ? Number(m[1]) : 1;
-    }
-
-    const isFail = se.kind === "sanity_fail";
-    const stripCount = flippedCount + (isFail ? 1 : 0);
-    if (stripCount > 0 && pCopy.discards && pCopy.discards.length >= stripCount) {
-      const removed = pCopy.discards.splice(pCopy.discards.length - stripCount, stripCount);
-      const removedSum = removed.reduce((acc, c) => acc + (c.value || 0), 0);
-      pCopy.discard_sum = Math.max(0, (pCopy.discard_sum || 0) - removedSum);
-      pCopy.insane_discard_count = pCopy.discards.filter((c) => c.is_insane).length;
-      pCopy.is_insane = pCopy.insane_discard_count >= 1;
-    }
-    if (isFail) {
-      pCopy.active = true;
-      if (pBase) pCopy.hand_count = Math.max(1, pBase.hand_count || 1);
-      if (se.actor === "human" && baseState.your_hand && baseState.your_hand.length) {
-        stateCopy.your_hand = JSON.parse(JSON.stringify(baseState.your_hand));
-        pCopy.hand = JSON.parse(JSON.stringify(baseState.your_hand));
-      }
-    }
-    stateCopy.deck_count = (stateCopy.deck_count || 0) + flippedCount;
-  }
-}
-
-/* Keep sane/insane token counts at their pre-round-end values during intermediate beats
-   so tokens only update when the Round Over / Match Over banner appears! */
-function stripRoundTokens(stateCopy, baseState) {
-  if (!stateCopy || !baseState) return;
-  const baseMap = Object.fromEntries((baseState.players || []).map((p) => [p.id, p]));
-  for (const p of stateCopy.players || []) {
-    const bp = baseMap[p.id];
-    if (bp) {
-      p.sane_tokens = bp.sane_tokens;
-      p.insane_tokens = bp.insane_tokens;
-    }
-  }
-}
-
-/* Hold back the next player's turn-start draw during intermediate resolution / sanity-check beats
-   so the draw animation only fires when the turn actually hands off to them! */
-function stripNextPlayerDraw(stateCopy, baseState, currentActorId) {
-  if (!stateCopy || !baseState) return;
-  const nextId = stateCopy.current_player_id;
-  if (!nextId || nextId === currentActorId) return;
-  const nextP = (stateCopy.players || []).find((p) => p.id === nextId);
-  const oldNextP = (baseState.players || []).find((p) => p.id === nextId);
-  if (!nextP || !nextP.active) return;
-  const preCount = oldNextP ? Math.min(1, oldNextP.hand_count || 1) : 1;
-  if (nextP.hand_count > preCount) {
-    const diff = nextP.hand_count - preCount;
-    nextP.hand_count = preCount;
-    stateCopy.deck_count = (stateCopy.deck_count || 0) + diff;
-    if (nextId === "human" && baseState.your_hand && baseState.your_hand.length === preCount) {
-      stateCopy.your_hand = JSON.parse(JSON.stringify(baseState.your_hand));
-    }
-  }
-}
-
-/* Helper: append Sanity Check warning beat + card-reveal beat(s) for any sanity_pass / sanity_fail entries.
-   When sanity_check_stop_on_insane is true (default), reveals each checked card ONE BY ONE! */
-function pushSanityCheckBeats(preState, finalState, sanityEntries, baseSeq) {
-  let working = JSON.parse(JSON.stringify(preState));
-  const oneByOne = finalState.sanity_check_stop_on_insane !== false;
-
-  for (const se of sanityEntries) {
-    const sid = se.actor;
-    const spFinal = (finalState.players || []).find((p) => p.id === sid);
-    const spWork = (working.players || []).find((p) => p.id === sid);
-    if (!spFinal || !spWork) continue;
-
-    const matchCount = se.text.match(/[\(（](\d+)[\)）]/);
-    const reqCount = matchCount ? Number(matchCount[1]) : (spWork.insane_discard_count || 1);
-    const isFail = se.kind === "sanity_fail";
-
-    // Identify the exact flipped cards appended during this sanity check
-    let flippedCount = 0;
-    const bracketMatch = se.text.match(/\[([^\]]+)\]/);
-    if (bracketMatch && bracketMatch[1] !== "no cards left" && bracketMatch[1] !== "牌堆已空") {
-      flippedCount = bracketMatch[1].split(",").length;
-    } else {
-      flippedCount = reqCount;
-    }
-    const totalAdded = flippedCount + (isFail ? 1 : 0);
-    const baseDiscardsLen = Math.max(0, (spFinal.discards || []).length - totalAdded);
-    const flippedCards = (spFinal.discards || []).slice(baseDiscardsLen, baseDiscardsLen + flippedCount);
-
-    // Beat A: Sanity Check Indicator BEFORE revealing any cards!
-    const isZh = isZhTheme();
-    const warnState = JSON.parse(JSON.stringify(working));
-    warnState.players.forEach((p) => (p.is_current_turn = false));
-    warnState.is_your_turn = false;
-    warnState.status_banner = isZh
-      ? `🧠 ${spFinal.name} 半夜醒来先看工作群（需翻 ${reqCount} 张）...`
-      : `🧠 ${spFinal.name} must perform a Sanity Check (${reqCount} card${reqCount === 1 ? "" : "s"})...`;
-
-    stepQueue.push({
-      state: warnState,
-      hideResultOverlay: true,
-      focusLogSeq: baseSeq,
-      targetHighlightId: null,
-      sanityCheckId: sid,
-      spotlightOverride: {
-        tag: ui("spotlight_sanity_title", { name: spFinal.name }),
-        text: isZh
-          ? `${spFinal.name} 已卷疯（${reqCount} 张内卷卡）—— 正在${oneByOne ? "逐张" : `一次性翻开 ${reqCount} 张`}查看工作群消息...`
-          : `${spFinal.name} is Insane (${reqCount} Other World card${reqCount === 1 ? "" : "s"}) — revealing ${oneByOne ? "one by one" : `${reqCount} cards`} from the deck...`,
-        card: null,
-      },
-      pauseMs: STEP_INTERVAL_MS,
-    });
-
-    // Beat B: Reveal cards one-by-one (default) or all at once.
-    // On a FAILED sanity check, split into:
-    //   1) Reveal the Other World card + "Sanity Check Failed!" (pause 2.2s)
-    //   2) Reveal their hand & eliminate them (pause 3.2s)
-    const elimLogEntry = isFail
-      ? (finalState.public_log || []).find((e) => e.seq > se.seq && e.kind === "elimination" && e.actor === sid)
-      : null;
-
-    if (oneByOne && flippedCards.length > 0) {
-      let stepState = JSON.parse(JSON.stringify(working));
-      for (let i = 0; i < flippedCards.length; i++) {
-        const card = flippedCards[i];
-        const isLastFlip = i === flippedCards.length - 1;
-        const nextStep = JSON.parse(JSON.stringify(stepState));
-        const pIdx = nextStep.players.findIndex((p) => p.id === sid);
-        if (pIdx >= 0) {
-          if (isLastFlip && !isFail) {
-            // Passed: keep player active and show final post-check discards (but hold off their draw until handoff)
-            nextStep.players[pIdx].discards.push(card);
-            nextStep.players[pIdx].discard_sum = (nextStep.players[pIdx].discard_sum || 0) + (card.value || 0);
-            nextStep.players[pIdx].insane_discard_count = nextStep.players[pIdx].discards.filter((c) => c.is_insane).length;
-            nextStep.players[pIdx].is_insane = nextStep.players[pIdx].insane_discard_count >= 1;
-          } else {
-            // Either an intermediate card OR the fatal Other World card (hand NOT revealed yet!)
-            nextStep.players[pIdx].discards.push(card);
-            nextStep.players[pIdx].discard_sum = (nextStep.players[pIdx].discard_sum || 0) + (card.value || 0);
-            nextStep.players[pIdx].insane_discard_count = nextStep.players[pIdx].discards.filter((c) => c.is_insane).length;
-            nextStep.players[pIdx].is_insane = nextStep.players[pIdx].insane_discard_count >= 1;
-          }
-        }
-        nextStep.deck_count = Math.max(0, (nextStep.deck_count || 0) - 1);
-        nextStep.deck_top_card = isLastFlip ? finalState.deck_top_card : nextStep.deck_top_card;
-        nextStep.public_log = finalState.public_log;
-        nextStep.players.forEach((p) => (p.is_current_turn = false));
-        nextStep.is_your_turn = false;
-
-        if (isLastFlip && isFail) {
-          // Step B-fail-1: Show ONLY the Other World card + "Sanity Check Failed!"
-          stepQueue.push({
-            state: nextStep,
-            hideResultOverlay: true,
-            focusLogSeq: se.seq,
-            targetHighlightId: null,
-            sanityCheckId: sid,
-            spotlightOverride: {
-              tag: `${ui("spotlight_sanity_fail")} — ${spFinal.name}`,
-              text: isZh
-                ? `${spFinal.name} 翻到了 ${card.name} (${card.value}) —— 内卷卡！半夜看群崩溃！`
-                : `${spFinal.name} revealed ${card.name} (${card.value}) — OTHER WORLD! Sanity Check Failed!`,
-              card,
-            },
-            pauseMs: STEP_INTERVAL_MS,
-          });
-
-          // Step B-fail-2: NOW reveal their hand & eliminate them!
-          const elimStep = JSON.parse(JSON.stringify(nextStep));
-          if (pIdx >= 0) {
-            elimStep.players[pIdx] = JSON.parse(JSON.stringify(spFinal));
-          }
-          if (sid === "human") {
-            elimStep.your_hand = [];
-          }
-          stripRoundTokens(elimStep, preState);
-          elimStep.players.forEach((p) => (p.is_current_turn = false));
-          elimStep.is_your_turn = false;
-          stepQueue.push({
-            state: elimStep,
-            hideResultOverlay: true,
-            focusLogSeq: elimLogEntry ? elimLogEntry.seq : se.seq,
-            targetHighlightId: null,
-            sanityCheckId: null,
-            pauseMs: ELIM_PAUSE_MS,
-          });
-          stepState = elimStep;
-        } else if (isLastFlip) {
-          stepQueue.push({
-            state: nextStep,
-            hideResultOverlay: true,
-            focusLogSeq: se.seq,
-            targetHighlightId: null,
-            sanityCheckId: sid,
-            pauseMs: STEP_INTERVAL_MS,
-          });
-          stepState = nextStep;
-        } else {
-          stepQueue.push({
-            state: nextStep,
-            hideResultOverlay: true,
-            focusLogSeq: baseSeq,
-            targetHighlightId: null,
-            sanityCheckId: sid,
-            spotlightOverride: {
-              tag: `${ui("spotlight_sanity_title", { name: spFinal.name })} (${i + 1}/${reqCount})`,
-              text: isZh
-                ? `${spFinal.name} 翻出 ${card.name} (${card.value}) —— ${card.is_insane ? "内卷卡！" : "普通卡！继续看群..."}`
-                : `${spFinal.name} reveals ${card.name} (${card.value}) — ${card.is_insane ? "OTHER WORLD!" : "Sane! Continuing check..."}`,
-              card,
-            },
-            pauseMs: STEP_INTERVAL_MS,
-          });
-          stepState = nextStep;
-        }
-      }
-      working = stepState;
-    } else {
-      const revealState = JSON.parse(JSON.stringify(working));
-      const idx = revealState.players.findIndex((p) => p.id === sid);
-      if (idx >= 0) {
-        if (isFail) {
-          // Reveal only the flipped cards first (hand not revealed yet)
-          for (const card of flippedCards) {
-            revealState.players[idx].discards.push(card);
-            revealState.players[idx].discard_sum = (revealState.players[idx].discard_sum || 0) + (card.value || 0);
-          }
-          revealState.players[idx].insane_discard_count = revealState.players[idx].discards.filter((c) => c.is_insane).length;
-          revealState.players[idx].is_insane = revealState.players[idx].insane_discard_count >= 1;
-        } else {
-          revealState.players[idx] = JSON.parse(JSON.stringify(spFinal));
-        }
-      }
-      revealState.deck_count = Math.max(0, (revealState.deck_count || 0) - flippedCards.length);
-      revealState.deck_top_card = finalState.deck_top_card;
-      revealState.public_log = finalState.public_log;
-      revealState.players.forEach((p) => (p.is_current_turn = false));
-      revealState.is_your_turn = false;
-
-      stepQueue.push({
-        state: revealState,
-        hideResultOverlay: true,
-        focusLogSeq: se.seq,
-        targetHighlightId: null,
-        sanityCheckId: sid,
-        pauseMs: STEP_INTERVAL_MS,
-      });
-
-      if (isFail) {
-        const elimStep = JSON.parse(JSON.stringify(revealState));
-        if (idx >= 0) {
-          elimStep.players[idx] = JSON.parse(JSON.stringify(spFinal));
-        }
-        if (sid === "human") {
-          elimStep.your_hand = [];
-        }
-        stripRoundTokens(elimStep, preState);
-        elimStep.players.forEach((p) => (p.is_current_turn = false));
-        elimStep.is_your_turn = false;
-        stepQueue.push({
-          state: elimStep,
-          hideResultOverlay: true,
-          focusLogSeq: elimLogEntry ? elimLogEntry.seq : se.seq,
-          targetHighlightId: null,
-          sanityCheckId: null,
-          pauseMs: ELIM_PAUSE_MS,
-        });
-        working = elimStep;
-      } else {
-        working = revealState;
-      }
-    }
-
-    baseSeq = se.seq;
-  }
-  return working;
-}
-
-/* Break a backend transition into clear sequential beats:
-   Beat 1: Actor A plays card + Target B highlighted (before B discards/is eliminated)
-   Beat 2: Resolution on Target B (B's discard, reveal, or elimination)
-   Beat S: Sanity Check indicator -> pause -> reveal cards (if any Sanity Check occurred!)
-   Beat 3: Turn Handoff to next player ("💭 Thinking..." / "★ Your Turn") or Round Over */
-function enqueueStateAsBeats(state) {
-  const baseState = lastQueuedState || currentState;
-  lastQueuedState = state;
-
-  const logs = state.public_log || [];
-  const lastQueuedSeq =
-    stepQueue.length > 0
-      ? (stepQueue[stepQueue.length - 1].focusLogSeq || prevRenderedLogSeq)
-      : prevRenderedLogSeq;
-
-  const newEntries = logs.filter((e) => e.seq > lastQueuedSeq && e.kind !== "banter");
-  const sanityEntries = newEntries.filter((e) => e.kind === "sanity_pass" || e.kind === "sanity_fail");
-  const isEndPhase = state.phase === "round_over" || state.phase === "match_over";
-
-  // Detect if an actor A played a card targeting another player B in the same round
-  if (baseState && baseState.match_id === state.match_id && baseState.round === state.round) {
-    const actionEntry = newEntries.find((e) => e.kind === "action" && e.actor);
-    if (actionEntry) {
-      const actorId = actionEntry.actor;
-      const oldActor = (baseState.players || []).find((p) => p.id === actorId);
-      const newActor = (state.players || []).find((p) => p.id === actorId);
-      const actorPlayedCard =
-        oldActor && newActor && (newActor.discards || []).length > (oldActor.discards || []).length
-          ? newActor.discards[oldActor.discards.length]
-          : null;
-
-      let targetPlayer = null;
-      const sanityActors = new Set(sanityEntries.map((e) => e.actor));
-      for (const np of state.players || []) {
-        if (np.id === actorId || sanityActors.has(np.id)) continue;
-        const op = (baseState.players || []).find((x) => x.id === np.id);
-        if (!op) continue;
-        const affected =
-          (op.active && !np.active) ||
-          (np.discards || []).length > (op.discards || []).length;
-        if (affected) {
-          targetPlayer = np;
-          break;
-        }
-      }
-      if (!targetPlayer) {
-        for (const np of state.players || []) {
-          if (np.id !== actorId && actionEntry.text.includes(np.name)) {
-            targetPlayer = np;
-            break;
-          }
-        }
-      }
-      // Self-targeting detection (e.g., Tommy Gun / R'lyeh Sane / The Musician / Stowaway Sane on self)
-      if (
-        !targetPlayer &&
-        newActor &&
-        (actionEntry.text.includes(`on ${newActor.name}`) ||
-          actionEntry.text.includes(`at ${newActor.name}`) ||
-          actionEntry.text.includes(`targeting ${newActor.name}`) ||
-          actionEntry.text.includes(`对 ${newActor.name}`))
-      ) {
-        targetPlayer = newActor;
-      }
-
-      if (actorPlayedCard && targetPlayer) {
-        const isZh = isZhTheme();
-        const isInsaneAction =
-          actionEntry.text.includes("[INSANE EFFECT]") || actionEntry.text.includes("【疯狂效果】");
-        // Check if this is Card 1 (guess), Card 2 (peek), or Card 3 (compare) for seat dialog bubbles!
-        const isGuessCard = actorPlayedCard.id === "investigators" || actorPlayedCard.id === "cultists";
-        const isPeekCard = actorPlayedCard.id === "the_fed" || actorPlayedCard.id === "nightgaunt";
-        const isCompareCard =
-          actorPlayedCard.id === "the_boxer" ||
-          (actorPlayedCard.id === "deep_one" && !isInsaneAction);
-
-        let beat1Dialogs = null;
-        let beat2Dialogs = null;
-
-        if (isGuessCard) {
-          const isCultistsInsane = actorPlayedCard.id === "cultists" && isInsaneAction;
-          const gMatch = actionEntry.text.match(/(?:guess(?:ing|es|ed)\s+|猜(?:点数|)\s*)(\d+)/i);
-          const guessedNum = gMatch ? gMatch[1] : null;
-          const isHit =
-            actionEntry.text.includes("HIT!") ||
-            actionEntry.text.includes("CORRECT!") ||
-            actionEntry.text.includes("holding a 1") ||
-            actionEntry.text.includes("hold a 1") ||
-            actionEntry.text.includes("猜中了") ||
-            actionEntry.text.includes("正好是 1 点");
-          const askText = isCultistsInsane
-            ? guessedNum !== null
-              ? ui("bubble_cultists_both", { guess: guessedNum })
-              : ui("bubble_cultists_one")
-            : guessedNum !== null
-            ? ui("bubble_guess", { guess: guessedNum })
-            : isZh
-            ? "💬 猜猜你的手牌..."
-            : "💬 Guessing your card...";
-          beat1Dialogs = { [actorId]: { kind: "ask", text: askText } };
-          beat2Dialogs = {
-            [targetPlayer.id]: isHit
-              ? { kind: "yes", text: ui("bubble_hit") }
-              : { kind: "no", text: ui("bubble_miss") },
-          };
-        } else if (isPeekCard || isCompareCard) {
-          beat1Dialogs = {
-            [actorId]: {
-              kind: "ask",
-              text: isPeekCard ? ui("bubble_peek") : ui("bubble_compare"),
-            },
-          };
-
-          // Find any newly added private note for the human so we can show the real card if human saw it!
-          const oldNotesLen = (baseState.your_private_notes || []).length;
-          const newNotes = (state.your_private_notes || []).slice(oldNotesLen);
-          const latestNote = newNotes.length ? newNotes[newNotes.length - 1] : null;
-          const noteCards = (latestNote && latestNote.cards) || [];
-
-          if (isPeekCard) {
-            if (actorId === "human" && noteCards.length > 0) {
-              const rc = noteCards[0];
-              beat2Dialogs = {
-                [targetPlayer.id]: {
-                  kind: rc.is_insane ? "card-other_world" : "card-arkham",
-                  text: `🃏 ${rc.value}: ${rc.name} (${rc.is_insane ? ui("type_other_world") : ui("type_arkham")})`,
-                },
-              };
-            } else {
-              beat2Dialogs = {
-                [targetPlayer.id]: {
-                  kind: "secret",
-                  text: ui("bubble_peeked"),
-                },
-              };
-            }
-          } else {
-            // Card 3 (Compare hands)
-            beat2Dialogs = {};
-            const oppCardRef = noteCards.find(
-              (c) => !["You", "Yours", "你的牌", "你"].includes(c.label)
-            );
-            if ((actorId === "human" || targetPlayer.id === "human") && oppCardRef) {
-              const oppId = actorId === "human" ? targetPlayer.id : actorId;
-              beat2Dialogs[oppId] = {
-                kind: oppCardRef.is_insane ? "card-other_world" : "card-arkham",
-                text: `🃏 ${oppCardRef.value}: ${oppCardRef.name} (${oppCardRef.is_insane ? ui("type_other_world") : ui("type_arkham")})`,
-              };
-            } else {
-              const oldTarget = (baseState.players || []).find((p) => p.id === targetPlayer.id);
-              const targetLost = oldTarget && oldTarget.active && !targetPlayer.active;
-              const actorLost = oldActor && oldActor.active && !newActor.active;
-              if (targetLost && targetPlayer.discards.length) {
-                const rc = targetPlayer.discards[targetPlayer.discards.length - 1];
-                beat2Dialogs[targetPlayer.id] = {
-                  kind: rc.is_insane ? "card-other_world" : "card-arkham",
-                  text: `🃏 ${rc.value}: ${rc.name} (${ui("badge_out")})`,
-                };
-              } else if (actorLost && newActor.discards.length) {
-                const rc = newActor.discards[newActor.discards.length - 1];
-                beat2Dialogs[actorId] = {
-                  kind: rc.is_insane ? "card-other_world" : "card-arkham",
-                  text: `🃏 ${rc.value}: ${rc.name} (${ui("badge_out")})`,
-                };
-              } else {
-                beat2Dialogs[targetPlayer.id] = { kind: "secret", text: ui("bubble_tie") };
-              }
-            }
-          }
-        }
-
-        // Beat 0: A plays the card into their discard zone FIRST (no target highlighted yet!)
-        const beat0State = JSON.parse(JSON.stringify(baseState));
-        beat0State.players.forEach((p) => (p.is_current_turn = p.id === actorId));
-        const b0Actor = beat0State.players.find((p) => p.id === actorId);
-        if (b0Actor) {
-          b0Actor.discards.push(actorPlayedCard);
-          b0Actor.discard_sum = (b0Actor.discard_sum || 0) + actorPlayedCard.value;
-          b0Actor.hand_count = Math.max(0, (b0Actor.hand_count || 1) - 1);
-          b0Actor.last_banter = newActor.last_banter || b0Actor.last_banter;
-        }
-        const playLine = ui("spotlight_play", {
-          name: newActor.name,
-          card: `${actorPlayedCard.name} (${actorPlayedCard.value})`,
-        });
-        beat0State.status_banner = `${playLine}...`;
-        beat0State.is_your_turn = false;
-
-        stepQueue.push({
-          state: beat0State,
-          hideResultOverlay: true,
-          focusLogSeq: lastQueuedSeq,
-          targetHighlightId: null,
-          turnRibbonOverride: ui("turn_ribbon"),
-          seatDialogs: null,
-          spotlightOverride: {
-            tag: playLine,
-            text: `${playLine}...`,
-            card: actorPlayedCard,
-          },
-          pauseMs: 1600,
-        });
-
-        // Beat 1: Target B lights up as "Targeted" (+ A's dialog bubble if Card 1/2/3!)
-        const beat1State = JSON.parse(JSON.stringify(beat0State));
-        const targetLine = isZh
-          ? `${newActor.name} 对 ${targetPlayer.name} 打出 ${actorPlayedCard.name} (${actorPlayedCard.value})...`
-          : `${newActor.name} targets ${targetPlayer.name} with ${actorPlayedCard.name} (${actorPlayedCard.value})...`;
-        beat1State.status_banner = targetLine;
-
-        stepQueue.push({
-          state: beat1State,
-          hideResultOverlay: true,
-          focusLogSeq: lastQueuedSeq,
-          targetHighlightId: targetPlayer.id,
-          turnRibbonOverride: ui("turn_ribbon"),
-          seatDialogs: beat1Dialogs,
-          spotlightOverride: {
-            tag: `${newActor.name} → ${targetPlayer.name}`,
-            text: isGuessCard && beat1Dialogs
-              ? `${newActor.name} → ${targetPlayer.name}: "${beat1Dialogs[actorId].text.replace("💬 ", "")}"`
-              : targetLine,
-            card: actorPlayedCard,
-          },
-          pauseMs: STEP_INTERVAL_MS,
-        });
-
-        // Beat 2: Resolution on B (WITHOUT yet showing any subsequent Sanity Check discards, round tokens, OR next player's draw!)
-        const beat2State = JSON.parse(JSON.stringify(state));
-        stripSanityCheckFromState(beat2State, baseState, sanityEntries);
-        stripNextPlayerDraw(beat2State, baseState, actorId);
-        stripRoundTokens(beat2State, baseState);
-        beat2State.players.forEach((p) => (p.is_current_turn = p.id === actorId));
-        beat2State.is_your_turn = false;
-        const firstSanitySeq = sanityEntries.length ? sanityEntries[0].seq : Infinity;
-        const resEntries = newEntries.filter(
-          (e) => e.seq < firstSanitySeq && e.kind !== "round_end" && e.kind !== "match_end"
-        );
-        const lastResSeq = resEntries.length ? resEntries[resEntries.length - 1].seq : actionEntry.seq;
-        const hadElim = resEntries.some((e) => e.kind === "elimination");
-        stepQueue.push({
-          state: beat2State,
-          hideResultOverlay: true,
-          focusLogSeq: lastResSeq,
-          targetHighlightId: targetPlayer.id,
-          turnRibbonOverride: "★ Active Turn",
-          seatDialogs: beat2Dialogs,
-          pauseMs: hadElim ? ELIM_PAUSE_MS : STEP_INTERVAL_MS,
-        });
-
-        // Beat S: Any Sanity Check(s) triggered on the next player's turn!
-        if (sanityEntries.length) {
-          pushSanityCheckBeats(beat2State, state, sanityEntries, lastResSeq);
-        }
-
-        // Final Beat: Clear highlights & hand off to next player or Round Over
-        stepQueue.push({
-          state,
-          hideResultOverlay: false,
-          focusLogSeq: logs.length ? logs[logs.length - 1].seq : null,
-          targetHighlightId: null,
-          turnRibbonOverride: null,
-          pauseMs: STEP_INTERVAL_MS,
-        });
-
-        updateQueueIndicator();
-        scheduleStepDrain();
-        return;
-      }
-    }
-  }
-
-  // Non-targeted play followed by Sanity Check(s)
-  if (sanityEntries.length && baseState && baseState.match_id === state.match_id && baseState.round === state.round) {
-    const firstSanitySeq = sanityEntries[0].seq;
-    const preEntries = newEntries.filter((e) => e.seq < firstSanitySeq);
-    let preState = JSON.parse(JSON.stringify(baseState));
-    let preSeq = lastQueuedSeq;
-    if (preEntries.length) {
-      // Show the non-targeted action first (without Sanity Check discards, round tokens, or next player's draw yet)
-      preState = JSON.parse(JSON.stringify(state));
-      stripSanityCheckFromState(preState, baseState, sanityEntries);
-      stripNextPlayerDraw(preState, baseState, preEntries[0].actor);
-      stripRoundTokens(preState, baseState);
-      preState.players.forEach((p) => (p.is_current_turn = false));
-      preState.is_your_turn = false;
-      preSeq = preEntries[preEntries.length - 1].seq;
-      stepQueue.push({
-        state: preState,
-        hideResultOverlay: true,
-        focusLogSeq: preSeq,
-        targetHighlightId: null,
-        pauseMs: STEP_INTERVAL_MS,
-      });
-    }
-    pushSanityCheckBeats(preState, state, sanityEntries, preSeq);
-    stepQueue.push({
-      state,
-      hideResultOverlay: false,
-      focusLogSeq: logs.length ? logs[logs.length - 1].seq : null,
-      targetHighlightId: null,
-      pauseMs: STEP_INTERVAL_MS,
-    });
-    updateQueueIndicator();
-    scheduleStepDrain();
-    return;
-  }
-
-  // Non-targeted plays (e.g., 4: The Urchin / Necronomicon, 7: The Entertainer, 0: R'lyeh Insane)
-  // Always pause AFTER the play resolves BEFORE the next player lights up and draws!
-  const nonTargetedAction = newEntries.find((e) => e.kind === "action" && e.actor);
-  const hasElimEntry = newEntries.some((e) => e.kind === "elimination" || e.kind === "sanity_fail");
-  if (hasElimEntry) {
-    const elimEntry = [...newEntries].reverse().find((e) => e.kind === "elimination" || e.kind === "sanity_fail");
-    const elimBeatState = JSON.parse(JSON.stringify(state));
-    stripNextPlayerDraw(elimBeatState, baseState, elimEntry.actor);
-    stripRoundTokens(elimBeatState, baseState);
-    elimBeatState.players.forEach((p) => (p.is_current_turn = false));
-    elimBeatState.is_your_turn = false;
-    stepQueue.push({
-      state: elimBeatState,
-      hideResultOverlay: true,
-      focusLogSeq: elimEntry.seq,
-      targetHighlightId: null,
-      pauseMs: ELIM_PAUSE_MS,
-    });
-    stepQueue.push({
-      state,
-      hideResultOverlay: false,
-      focusLogSeq: logs.length ? logs[logs.length - 1].seq : null,
-      targetHighlightId: null,
-      pauseMs: STEP_INTERVAL_MS,
-    });
-  } else if (
-    nonTargetedAction &&
-    baseState &&
-    baseState.match_id === state.match_id &&
-    baseState.round === state.round &&
-    state.current_player_id !== nonTargetedAction.actor
-  ) {
-    // Beat 1: Show actor playing the card (next player has NOT drawn yet!)
-    const playBeatState = JSON.parse(JSON.stringify(state));
-    stripNextPlayerDraw(playBeatState, baseState, nonTargetedAction.actor);
-    stripRoundTokens(playBeatState, baseState);
-    playBeatState.players.forEach((p) => (p.is_current_turn = p.id === nonTargetedAction.actor));
-    playBeatState.is_your_turn = false;
-    stepQueue.push({
-      state: playBeatState,
-      hideResultOverlay: true,
-      focusLogSeq: nonTargetedAction.seq,
-      targetHighlightId: null,
-      turnRibbonOverride: "★ Active Turn",
-      pauseMs: STEP_INTERVAL_MS,
-    });
-    // Beat 2: Hand off to next player (now drawing their card) or Round Over
-    stepQueue.push({
-      state,
-      hideResultOverlay: false,
-      focusLogSeq: logs.length ? logs[logs.length - 1].seq : null,
-      targetHighlightId: null,
-      turnRibbonOverride: null,
-      pauseMs: STEP_INTERVAL_MS,
-    });
-  } else if (newEntries.length >= 2) {
-    newEntries.forEach((entry, idx) => {
-      const isLast = idx === newEntries.length - 1;
-      stepQueue.push({
-        state,
-        hideResultOverlay: isEndPhase && !isLast,
-        focusLogSeq: entry.seq,
-        targetHighlightId: null,
-        pauseMs: STEP_INTERVAL_MS,
-      });
-    });
-  } else {
-    stepQueue.push({
-      state,
-      hideResultOverlay: false,
-      focusLogSeq: newEntries.length === 1 ? newEntries[0].seq : null,
-      targetHighlightId: null,
-      pauseMs: STEP_INTERVAL_MS,
-    });
-  }
-  updateQueueIndicator();
-  scheduleStepDrain();
-}
-
-function renderHumanArea(state, hideResultOverlay, targetHighlightId = null, sanityCheckId = null, seatDialogs = null) {
+function renderHumanArea(
+  state,
+  hideResultOverlay,
+  targetHighlightId = null,
+  sanityCheckId = null,
+  seatDialogs = null,
+  turnRibbonOverride = null,
+  activeActorId = null,
+  interactiveNow = false
+) {
   const human = (state.players || []).find((p) => p.is_human);
   if (!human) return;
 
   const humanAreaEl = document.getElementById("human-area");
   const isHumanSanity = sanityCheckId === "human";
   const isHumanTargeted = targetHighlightId === "human";
-  const isHumanSelfTargeted = isHumanTargeted && Boolean(human.is_current_turn);
+  const isHumanCurrent = activeActorId ? activeActorId === "human" : Boolean(human.is_current_turn);
+  const isHumanSelfTargeted = isHumanTargeted && isHumanCurrent;
   const isHumanActiveTurn = Boolean(
-    human.is_current_turn &&
+    isHumanCurrent &&
       !hideResultOverlay &&
       state.phase !== "round_over" &&
       state.phase !== "match_over" &&
@@ -1558,7 +893,7 @@ function renderHumanArea(state, hideResultOverlay, targetHighlightId = null, san
         humanAreaEl.prepend(ribbon);
       }
       ribbon.className = "turn-ribbon";
-      ribbon.textContent = ui("your_turn_ribbon");
+      ribbon.textContent = turnRibbonOverride || ui("your_turn_ribbon");
     } else if (ribbon) {
       ribbon.remove();
     }
@@ -1596,7 +931,6 @@ function renderHumanArea(state, hideResultOverlay, targetHighlightId = null, san
   const handEl = document.getElementById("human-hand");
   const legal = state.legal_moves || [];
   const legalCardIds = new Set(legal.map((m) => m.card_id));
-  const interactiveNow = !hideResultOverlay && stepQueue.length === 0 && state.is_your_turn;
 
   if (interactiveNow && state.phase === "awaiting_move") {
     if (selectedCardId && !legalCardIds.has(selectedCardId)) {
@@ -1652,7 +986,16 @@ function renderHumanArea(state, hideResultOverlay, targetHighlightId = null, san
           selectedMode = modesForCard.some((m) => m.mode === "sane") ? "sane" : modesForCard[0]?.mode || "sane";
           selectedTarget = null;
           selectedGuess = null;
-          renderHumanArea(state, hideResultOverlay, targetHighlightId, sanityCheckId, seatDialogs);
+          renderHumanArea(
+            state,
+            hideResultOverlay,
+            targetHighlightId,
+            sanityCheckId,
+            seatDialogs,
+            turnRibbonOverride,
+            activeActorId,
+            interactiveNow
+          );
         }
       };
     });
@@ -1665,9 +1008,7 @@ function renderActionControls(state, interactiveNow = false) {
   const box = document.getElementById("action-controls");
 
   if (!interactiveNow) {
-    const waitSub = isZhTheme()
-      ? (stepQueue.length > 0 ? "正在回放牌桌动态..." : "等待其他同事行动...")
-      : (stepQueue.length > 0 ? "Playing back table actions..." : "Waiting for other investigators...");
+    const waitSub = isZhTheme() ? "等待其他同事行动..." : "Waiting for other investigators...";
     box.innerHTML = `
       <div class="muted" style="margin:auto;text-align:center;line-height:1.5">
         <div style="font-size:0.98rem;color:var(--text);margin-bottom:4px">${escapeHtml(state.status_banner)}</div>
@@ -1864,11 +1205,21 @@ function updateVisibility() {
   table.classList.toggle("hidden", showLobby);
 }
 
-function applyStep(step) {
-  const { state, hideResultOverlay, focusLogSeq, targetHighlightId, spotlightOverride, turnRibbonOverride, sanityCheckId, seatDialogs, pauseMs } = step;
+function renderState(state) {
   const prev = prevStateSnapshot;
-  lastStepRenderAt = Date.now();
-  lastStepPauseMs = pauseMs || STEP_INTERVAL_MS;
+  const pres = state.presentation || {};
+  const hideResultOverlay = Boolean(pres.hide_result_overlay);
+  const targetHighlightId = pres.target_highlight_id || null;
+  const sanityCheckId = pres.sanity_check_id || null;
+  const turnRibbonOverride = pres.turn_ribbon || null;
+  const seatDialogs = pres.seat_dialogs || null;
+  const spotlightOverride = pres.spotlight || null;
+  const activeActorId = pres.active_actor_id || null;
+  const interactiveNow =
+    (pres.interactive !== undefined ? Boolean(pres.interactive) : true) &&
+    !hideResultOverlay &&
+    Boolean(state.is_your_turn);
+
   pendingSubmission = false;
   currentState = state;
 
@@ -1886,7 +1237,7 @@ function applyStep(step) {
   document.getElementById("status-text").textContent = state.status_banner || (isZhTheme() ? "就绪" : "Ready");
   const dot = document.getElementById("status-dot");
   dot.classList.remove("thinking", "your-turn");
-  if (!hideResultOverlay && stepQueue.length === 0 && state.is_your_turn) {
+  if (interactiveNow) {
     dot.classList.add("your-turn");
   } else if (state.phase && !["lobby", "round_over", "match_over"].includes(state.phase)) {
     dot.classList.add("thinking");
@@ -1895,9 +1246,32 @@ function applyStep(step) {
   updateVisibility();
 
   if (state.phase && state.phase !== "lobby" && !forceLobby) {
-    renderOpponents(state, prev, hideResultOverlay, targetHighlightId, turnRibbonOverride, sanityCheckId, seatDialogs);
-    renderTableCenter(state, prev, { hideResultOverlay, focusLogSeq, spotlightOverride });
-    renderHumanArea(state, hideResultOverlay, targetHighlightId, sanityCheckId, seatDialogs);
+    renderOpponents(
+      state,
+      prev,
+      hideResultOverlay,
+      targetHighlightId,
+      turnRibbonOverride,
+      sanityCheckId,
+      seatDialogs,
+      activeActorId
+    );
+    renderTableCenter(state, prev, {
+      hideResultOverlay,
+      spotlightOverride,
+      activeActorId,
+      interactiveNow,
+    });
+    renderHumanArea(
+      state,
+      hideResultOverlay,
+      targetHighlightId,
+      sanityCheckId,
+      seatDialogs,
+      turnRibbonOverride,
+      activeActorId,
+      interactiveNow
+    );
     triggerStateAnimations(prev, state);
   }
   prevStateSnapshot = state;
@@ -1914,18 +1288,11 @@ async function pollState() {
         data.phase === "lobby" ||
         data.match_id !== currentState.match_id;
       if (isReset) {
-        if (stepDrainTimer) {
-          clearTimeout(stepDrainTimer);
-          stepDrainTimer = null;
-        }
-        stepQueue = [];
         prevRenderedLogSeq = 0;
         prevStateSnapshot = null;
-        lastQueuedState = data;
-        applyStep({ state: data, hideResultOverlay: false, focusLogSeq: null, targetHighlightId: null });
-      } else {
-        enqueueStateAsBeats(data);
+        resultModalDismissedKey = null;
       }
+      renderState(data);
     }
   } catch (err) {
     document.getElementById("status-text").textContent = "Reconnecting to local server...";
@@ -1949,14 +1316,12 @@ document.getElementById("btn-start-match").onclick = async () => {
     id: `cpu-${idx + 1}`,
     name: box.querySelector(".cpu-name").value.trim() || `CPU ${idx + 1}`,
     model: box.querySelector(".cpu-model").value,
-    personality: box.querySelector(".cpu-personality").value.trim(),
   }));
 
   const payload = {
     theme: selectedThemeId,
     human_name: document.getElementById("human-name").value.trim() || defaultHuman,
     sanity_check_stop_on_insane: document.getElementById("sanity-mode").value === "one_by_one",
-    enable_banter: (document.getElementById("banter-mode")?.value || "on") === "on",
     cpus,
   };
 
@@ -1988,4 +1353,4 @@ document.getElementById("modal-backdrop").onclick = () => {
 };
 
 pollState();
-setInterval(pollState, 600);
+setInterval(pollState, 250);

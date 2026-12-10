@@ -16,15 +16,6 @@ def _run(coro):
         return stop.value
 
 
-def _pick_legal_move_from_prompt(prompt: str, banter: str = "Watch closely, investigator.") -> dict:
-    """Parse the compact CPU view JSON embedded at the end of a turn prompt and pick a legal move."""
-    json_str = prompt.splitlines()[-1]
-    view = json.loads(json_str)
-    move = rr.build_fallback_move(view)
-    move["banter"] = banter
-    return move
-
-
 class TestRefereeRunner(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,19 +36,19 @@ class TestRefereeRunner(unittest.TestCase):
             inbox_path=self.inbox_path,
             cpu_timeout_s=None,
             poll_interval_s=0.01,
+            pace_scale=0.0,
         )
 
     def test_new_game_spawns_cpus_and_preserves_privacy(self) -> None:
         spawned: list[tuple[str, str]] = []
 
-        def factory(standing_prompt: str, role: str, model: str):
-            spawned.append((role, model))
+        def factory(player_id: str, model: str):
+            spawned.append((player_id, model))
 
-            async def call_turn(turn_prompt: str, schema: dict):
-                view = json.loads(turn_prompt.splitlines()[-1])
+            async def call_turn(view: dict):
                 for p in view["players"]:
                     self.assertNotIn("hand", p)
-                return _pick_legal_move_from_prompt(turn_prompt, banter="Proceeding cautiously.")
+                return rr.build_fallback_move(view)
 
             return call_turn
 
@@ -67,7 +58,7 @@ class TestRefereeRunner(unittest.TestCase):
                 {
                     "event_id": "evt_1",
                     "type": "new_game",
-                    "payload": {"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS},
+                    "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
                 seed=42,
             )
@@ -79,12 +70,10 @@ class TestRefereeRunner(unittest.TestCase):
         hv = json.loads(self.human_view_path.read_text(encoding="utf-8"))
         self.assertEqual(hv["round"], 1)
 
-    def test_human_move_and_banter_preserved(self) -> None:
-        expected_banter = "准点下班，绝不加班！"
-
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                return _pick_legal_move_from_prompt(turn_prompt, banter=expected_banter)
+    def test_human_move_drives_round_forward(self) -> None:
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
+                return rr.build_fallback_move(view)
 
             return call_turn
 
@@ -94,7 +83,7 @@ class TestRefereeRunner(unittest.TestCase):
                 {
                     "event_id": "evt_new",
                     "type": "new_game",
-                    "payload": {"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS},
+                    "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
                 seed=7,
             )
@@ -117,17 +106,10 @@ class TestRefereeRunner(unittest.TestCase):
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["awaiting"], "human")
 
-        hv_after = json.loads(self.human_view_path.read_text(encoding="utf-8"))
-        log_texts = [entry["text"] for entry in hv_after["public_log"]]
-        self.assertTrue(
-            any(expected_banter in text for text in log_texts),
-            f"Expected banter in public_log, got: {log_texts}",
-        )
-
     def test_never_auto_advances_round_over(self) -> None:
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                return _pick_legal_move_from_prompt(turn_prompt)
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
+                return rr.build_fallback_move(view)
 
             return call_turn
 
@@ -137,7 +119,7 @@ class TestRefereeRunner(unittest.TestCase):
                 {
                     "event_id": "evt_1",
                     "type": "new_game",
-                    "payload": {"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS},
+                    "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
                 seed=11,
             )
@@ -157,9 +139,9 @@ class TestRefereeRunner(unittest.TestCase):
         self.assertEqual(resp2["awaiting"], "human")
 
     def test_return_lobby_clears_cpus_and_resets_view(self) -> None:
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                return _pick_legal_move_from_prompt(turn_prompt)
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
+                return rr.build_fallback_move(view)
 
             return call_turn
 
@@ -169,7 +151,7 @@ class TestRefereeRunner(unittest.TestCase):
                 {
                     "event_id": "evt_1",
                     "type": "new_game",
-                    "payload": {"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS},
+                    "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
                 seed=5,
             )
@@ -182,24 +164,20 @@ class TestRefereeRunner(unittest.TestCase):
         hv = json.loads(self.human_view_path.read_text(encoding="utf-8"))
         self.assertEqual(hv["phase"], "lobby")
 
-    def test_illegal_move_retries_and_falls_back_cleanly(self) -> None:
-        call_counts: dict[str, int] = {}
-
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                call_counts[role] = call_counts.get(role, 0) + 1
+    def test_illegal_move_falls_back_cleanly(self) -> None:
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
                 return {
                     "card_id": "nonexistent_card",
                     "mode": "sane",
                     "target": None,
                     "guess": None,
-                    "banter": "Invalid move",
                 }
 
             return call_turn
 
         ctrl = self._make_controller(factory)
-        state = engine.create_match({"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS}, seed=3)
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=3)
         state["starting_player_idx"] = 1
         state["current_player_idx"] = 1
         state["phase"] = "turn_start"
@@ -209,95 +187,6 @@ class TestRefereeRunner(unittest.TestCase):
 
         resp = _run(ctrl.drive_cpu_turns())
         self.assertEqual(resp["awaiting"], "human")
-        self.assertTrue(any(c >= 2 for c in call_counts.values()))
-
-    def test_flash_error_falls_back_to_flash_lite(self) -> None:
-        spawned_models: list[tuple[str, str]] = []
-
-        def factory(standing_prompt: str, role: str, model: str):
-            spawned_models.append((role, model))
-
-            async def call_turn(turn_prompt: str, schema: dict):
-                if model == "flash":
-                    raise RuntimeError("503 No capacity available")
-                return _pick_legal_move_from_prompt(turn_prompt, banter="Switching to a nimbler mind!")
-
-            return call_turn
-
-        ctrl = self._make_controller(factory)
-        state = engine.create_match({"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS}, seed=9)
-        state["starting_player_idx"] = 1
-        state["current_player_idx"] = 1
-        state["phase"] = "turn_start"
-        engine.advance_until_input(state)
-        engine.save_game_state(state, self.state_path, self.human_view_path)
-        ctrl._spawn_all_cpus(state)
-
-        resp = _run(ctrl.drive_cpu_turns())
-        self.assertEqual(resp["awaiting"], "human")
-        self.assertEqual(ctrl.cpu_configs["cpu-1"]["model"], "flash_lite")
-        self.assertTrue(any(m == "flash_lite" for _, m in spawned_models))
-
-    def test_timeout_nudges_same_agent_before_fallback(self) -> None:
-        prompts_seen: list[tuple[str, str]] = []
-        timed_out_once = {"cpu-1": False}
-
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                prompts_seen.append((role, turn_prompt))
-                if "cpu-1" in role and not timed_out_once["cpu-1"]:
-                    timed_out_once["cpu-1"] = True
-                    raise TimeoutError("simulated 10s timeout")
-                return _pick_legal_move_from_prompt(turn_prompt, banter="Pardon the delay!")
-
-            return call_turn
-
-        ctrl = self._make_controller(factory)
-        state = engine.create_match({"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS}, seed=9)
-        state["starting_player_idx"] = 1
-        state["current_player_idx"] = 1
-        state["phase"] = "turn_start"
-        engine.advance_until_input(state)
-        engine.save_game_state(state, self.state_path, self.human_view_path)
-        ctrl._spawn_all_cpus(state)
-
-        resp = _run(ctrl.drive_cpu_turns())
-        self.assertEqual(resp["awaiting"], "human")
-        self.assertEqual(ctrl.cpu_configs["cpu-1"]["model"], "flash")
-        cpu1_prompts = [p for r, p in prompts_seen if "cpu-1" in r]
-        self.assertGreaterEqual(len(cpu1_prompts), 2)
-        self.assertIn("10 seconds", cpu1_prompts[1])
-
-    def test_missing_finish_retries_same_agent_without_downgrade(self) -> None:
-        prompts_seen: list[tuple[str, str]] = []
-        failed_once = {"cpu-1": False}
-
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                prompts_seen.append((role, turn_prompt))
-                if "cpu-1" in role and not failed_once["cpu-1"]:
-                    failed_once["cpu-1"] = True
-                    raise RuntimeError('agent "abc": the agent ended without calling finish')
-                return _pick_legal_move_from_prompt(turn_prompt, banter="Calling finish now!")
-
-            return call_turn
-
-        ctrl = self._make_controller(factory)
-        state = engine.create_match({"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS}, seed=9)
-        state["starting_player_idx"] = 1
-        state["current_player_idx"] = 1
-        state["phase"] = "turn_start"
-        engine.advance_until_input(state)
-        engine.save_game_state(state, self.state_path, self.human_view_path)
-        ctrl._spawn_all_cpus(state)
-
-        resp = _run(ctrl.drive_cpu_turns())
-        self.assertEqual(resp["awaiting"], "human")
-        # Stayed on flash — NOT downgraded to flash_lite
-        self.assertEqual(ctrl.cpu_configs["cpu-1"]["model"], "flash")
-        cpu1_prompts = [p for r, p in prompts_seen if "cpu-1" in r]
-        self.assertGreaterEqual(len(cpu1_prompts), 2)
-        self.assertIn("finish", cpu1_prompts[1].lower())
 
     def test_build_fallback_move_all_phases(self) -> None:
         rlyeh_mv = rr.build_fallback_move({"phase": "awaiting_rlyeh_decision", "legal_moves": []})
@@ -331,9 +220,9 @@ class TestRefereeRunner(unittest.TestCase):
         self.assertEqual(move_mv["guess"], 5)
 
     def test_poll_once_reads_inbox_and_deduplicates(self) -> None:
-        def factory(standing_prompt: str, role: str, model: str):
-            async def call_turn(turn_prompt: str, schema: dict):
-                return _pick_legal_move_from_prompt(turn_prompt)
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
+                return rr.build_fallback_move(view)
 
             return call_turn
 
@@ -345,7 +234,7 @@ class TestRefereeRunner(unittest.TestCase):
             {
                 "event_id": "poll_1",
                 "type": "new_game",
-                "payload": {"human_name": "Investigator", "cpus": engine.DEFAULT_CPUS},
+                "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
             },
         )
         res1 = _run(ctrl.poll_once())
@@ -363,6 +252,48 @@ class TestRefereeRunner(unittest.TestCase):
         self.assertEqual(res2["phase"], "lobby")
         self.assertEqual(ctrl.last_event_id, "poll_2")
         self.assertEqual(len(ctrl.cpu_agents), 0)
+
+    def test_paced_targeted_move_publishes_exact_target_highlight_and_dialogs(self) -> None:
+        published_beats: list[dict] = []
+
+        def factory(player_id: str, model: str):
+            async def call_turn(view: dict):
+                return rr.build_fallback_move(view)
+
+            return call_turn
+
+        ctrl = self._make_controller(factory)
+        orig_publish = ctrl._publish_beat
+
+        def spy_publish(state, presentation, persist_game_state=False):
+            published_beats.append(dict(presentation))
+            return orig_publish(state, presentation, persist_game_state=persist_game_state)
+
+        ctrl._publish_beat = spy_publish  # type: ignore[method-assign]
+
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state["starting_player_idx"] = 0
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["investigators", "the_musician"]
+        state["players"][3]["hand"] = ["the_boxer"]
+        engine.save_game_state(state, self.state_path, self.human_view_path)
+        ctrl._spawn_all_cpus(state)
+
+        res = _run(
+            ctrl._apply_move_paced(
+                state,
+                "human",
+                {"card_id": "investigators", "mode": "sane", "target": "cpu-3", "guess": 3},
+            )
+        )
+        self.assertTrue(res["ok"])
+        target_beats = [b for b in published_beats if b.get("target_highlight_id") is not None]
+        self.assertGreaterEqual(len(target_beats), 2)
+        for b in target_beats:
+            self.assertEqual(b["target_highlight_id"], "cpu-3")
+        self.assertTrue(any((b.get("seat_dialogs") or {}).get("human", {}).get("kind") == "ask" for b in target_beats))
+        self.assertTrue(any((b.get("seat_dialogs") or {}).get("cpu-3", {}).get("kind") == "yes" for b in target_beats))
 
 
 if __name__ == "__main__":

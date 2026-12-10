@@ -11,50 +11,24 @@
     "lobby_heading": "《年终述职》—— 准备开会",
     "lobby_desc_html": "年底了，部门里只剩一个 <strong>S 绩效名额</strong>，还有人传公司要裁员。每个人手里那张牌，就是你眼下的靠山或筹码；一局结束时，谁的靠山最硬，谁就赢下这一局。<br/><strong>内卷卡（异界卡）</strong>代表被工作吞噬的那一面：熬夜、内卷、甩锅。用了它们你会更强，但也离“卷疯了”更近。<br/>• <strong style=\"color:#84efe0\">清醒标记（2 枚获胜）</strong>：准点下班，还拿到了好绩效 &nbsp;|&nbsp; <strong style=\"color:#ff99ba\">疯狂标记（3 枚获胜）</strong>：升职加薪了，人也头秃了<br/>• <strong>半夜看群（理智检定）</strong>：半夜醒来先看一眼工作群，翻到内卷卡说明你崩溃了，本局出局。",
     "default_human_name": "老王",
-    "human_personality": "打工人（人类玩家）",
     "use_pixel_icons": true,
     "default_cpus": [
       {
         "id": "cpu-1",
         "name": "张阿姨",
-        "personality": "部门老资历 — 准点下班雷打不动，茶水间情报最灵通；偏好保持清醒、善用年假申请与稳健推理，绝不半夜看群。",
-        "model": "flash",
-        "voice_examples": [
-          "五点半一到我就拎包走人，别拿加班吓唬我。",
-          "茶水间刚听说的消息，准得很！",
-          "年轻人别那么卷，保住发际线要紧。"
-        ]
+        "model": "nn_easy"
       },
       {
         "id": "cpu-2",
         "name": "李哥",
-        "personality": "拼命三郎卷王 — 天天凌晨两点喝咖啡改 PPT，热衷打出内卷卡搏疯狂效果，一心攒够辞职信财务自由。",
-        "model": "flash",
-        "voice_examples": [
-          "凌晨两点咖啡续命，这版 PPT 绝对拿 S！",
-          "再卷两张我就递辞职信、提桶跑路财务自由！",
-          "谁敢拦我升职加薪？今晚通宵干到底！"
-        ]
+        "model": "nn_easy"
       },
       {
         "id": "cpu-3",
         "name": "赵总",
-        "personality": "笑面虎管理层 — 精明算计、深谙办公室政治，死盯弃牌区精准控场，最爱调岗换牌与绩效面谈拿捏下属。",
-        "model": "flash",
-        "voice_examples": [
-          "小同志别紧张，咱们先对齐一下颗粒度。",
-          "弃牌区我都看在眼里，部门格局得打开。",
-          "这个绩效面谈，我心里早就排好队了。"
-        ]
+        "model": "nn_easy"
       }
     ]
-  },
-  "referee": {
-    "banter_instruction": "Write your banter in witty, natural Simplified Chinese matching the 《年终述职》 office-survival satire theme (1 short sentence, under 25 Chinese characters).",
-    "fallback_rlyeh": "先稳一手，继续。",
-    "fallback_tillinghast": "组织架构微调一下。",
-    "fallback_move": "按流程走吧。",
-    "setting_intro": "《年终述职》—— 年底部门只剩一个 S 绩效名额，还有人传公司要裁员。每个人手里的牌就是眼下的靠山或筹码；清醒标记=准点下班还拿好绩效，疯狂标记=升职加薪人也头秃，内卷卡(OW)=熬夜/内卷/甩锅，理智检定=半夜醒来看工作群（翻到内卷卡就崩溃出局）。"
   },
   "engine": {
     "lobby_banner": "配置你的部门牌桌，准备开始年终述职。",
@@ -111,7 +85,6 @@
     "tillinghast_target_note": "{name} 发动空降 VP 组织架构调整 —— 你拿到了 {card}。",
     "tillinghast_actor_note": "空降 VP 架构调整完成：留给自己 {kept}；发出 {given}。",
     "tillinghast_complete_log": "{name} 完成了空降 VP 组织架构调整 —— 每位在局玩家都拿到了新手牌！",
-    "banter_log": "{name}：「{banter}」",
     "tommy_gun_no_target": "{name} 打出 {card} (0){mode_tag} —— 场上没有可选目标。",
     "tommy_gun_log": "{name} 对 {target} 发出 {card} (0){mode_tag} —— 将 {drawn} 塞进 {target} 的弃牌区（不发动任何效果）。",
     "tommy_gun_empty": "0 张牌（牌堆已空）",
@@ -176,22 +149,16 @@
     "label_sanity_mode": "半夜看群（理智检定）翻牌方式",
     "sanity_one_by_one": "逐张翻开（翻到内卷卡立即停止）",
     "sanity_all_at_once": "一次性翻开全部 N 张",
-    "label_banter_mode": "同事台词（聊天）",
-    "banter_on": "开启（带职场人设台词）",
-    "banter_off": "关闭（安静模式，更快）",
     "counter_title": "🧮 记牌器（场上剩余）",
     "counter_subtitle": "已扣除弃牌与你的手牌",
     "counter_eggs_aside": "锅在一旁",
-    "model_hint_html": "<strong>关于电脑对手模型：</strong> 子代理支持 <code>inherit</code>（跟随当前对话所选模型）、<code>flash_lite</code>（最快）、<code>flash</code>（均衡）与 <code>pro</code>（最强推理）。",
     "section_cpus": "部门同事（AI 对手）",
     "btn_start_match": "开始述职",
     "starting_match": "正在发牌...",
     "cpu_name_placeholder": "同事花名",
-    "cpu_persona_placeholder": "人设 / 打法风格",
-    "model_inherit": "inherit（跟随当前对话模型）",
-    "model_flash_lite": "flash_lite（最快）",
-    "model_flash": "flash（均衡）",
-    "model_pro": "pro（最强）",
+    "model_nn_easy": "nn_easy（本地神经网络 · 简单）",
+    "model_nn_medium": "nn_medium（本地神经网络 · 中等）",
+    "model_nn_hard": "nn_hard（本地神经网络 · 困难）",
     "round_prefix": "第 ",
     "round_suffix": " 局",
     "deck_label": "牌堆：",
@@ -292,8 +259,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "any_unprotected_or_self",
-      "needs_guess_sane": false,
-      "flavor": "一条“@所有人”的群消息砸到头上，往对方弃牌区塞进两张牌，不触发任何效果。"
+      "needs_guess_sane": false
     },
     {
       "id": "rlyeh",
@@ -310,8 +276,7 @@
       "needs_target_sane": "any_unprotected_or_self",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "裁员名单突然泄露，整个牌堆翻面明牌，你下回合开始时可以在半夜看群前直接宣布本局结束。"
+      "needs_guess_insane": false
     },
     {
       "id": "stowaway_eggs",
@@ -328,8 +293,7 @@
       "needs_target_sane": "none",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "开局放在一旁的黑锅，只有抢功劳的同事会甩给你；主动认锅（打出）就出局，被迫甩掉（弃掉）则没事。"
+      "needs_guess_insane": false
     },
     {
       "id": "investigators",
@@ -344,8 +308,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "other_unprotected",
-      "needs_guess_sane": "non_one",
-      "flavor": "茶水间到处打听底细的八卦同事，猜中对方手里的非 1 点数就能直接送他出局。"
+      "needs_guess_sane": "non_one"
     },
     {
       "id": "cultists",
@@ -362,8 +325,7 @@
       "needs_target_sane": "other_unprotected",
       "needs_target_insane": "other_unprotected",
       "needs_guess_sane": "non_one",
-      "needs_guess_insane": "non_one",
-      "flavor": "狼性文化信徒先查对方是不是 1 点同类，是就直接出局；不是的话再照常猜一次点数。"
+      "needs_guess_insane": "non_one"
     },
     {
       "id": "the_fed",
@@ -378,8 +340,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "other_unprotected",
-      "needs_guess_sane": false,
-      "flavor": "IT 网管能看到你的电脑屏幕，秘密偷看一名玩家的手牌。"
+      "needs_guess_sane": false
     },
     {
       "id": "nightgaunt",
@@ -396,8 +357,7 @@
       "needs_target_sane": "other_unprotected",
       "needs_target_insane": "other_unprotected",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "凌晨两点的冰美式咖啡，偷看完手牌还能再续一个完整回合，而且这回合不用半夜看群。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_boxer",
@@ -412,8 +372,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "other_unprotected",
-      "needs_guess_sane": false,
-      "flavor": "拉进会议室做绩效面谈，两个人把手牌摆出来比靠山，点数低的出局、平局相安无事。"
+      "needs_guess_sane": false
     },
     {
       "id": "deep_one",
@@ -430,8 +389,7 @@
       "needs_target_sane": "other_unprotected",
       "needs_target_insane": "other_unprotected_sane",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "卷王专挑还在准点下班的清醒人下手，指定一名清醒玩家直接卷出局。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_urchin",
@@ -446,8 +404,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "none",
-      "needs_guess_sane": false,
-      "flavor": "提交年假申请彻底失联，到你下回合开始前谁也找不到你、不能选你为目标。"
+      "needs_guess_sane": false
     },
     {
       "id": "necronomicon",
@@ -464,8 +421,7 @@
       "needs_target_sane": "none",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "手里握着老板的把柄，本局结束前免疫一切出局效果，谁都动不了你。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_musician",
@@ -480,8 +436,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "any_unprotected_or_self",
-      "needs_guess_sane": false,
-      "flavor": "产品经理一拍脑袋改需求，逼一名玩家（也可以是自己）推倒重来、弃掉手牌重抽。"
+      "needs_guess_sane": false
     },
     {
       "id": "stowaway",
@@ -498,8 +453,7 @@
       "needs_target_sane": "any_unprotected_or_self",
       "needs_target_insane": "other_unprotected",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "抢功劳的同事一把夺走别人的成果手牌，顺手把一旁的“锅”甩给对方，自己立刻打出一张牌。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_sailor",
@@ -514,8 +468,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "other_unprotected",
-      "needs_guess_sane": false,
-      "flavor": "HR 突然找你谈话给你调岗，和一名玩家秘密交换手牌。"
+      "needs_guess_sane": false
     },
     {
       "id": "randall_tillinghast",
@@ -532,8 +485,7 @@
       "needs_target_sane": "other_unprotected",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "空降 VP 大搞组织架构调整，收走所有人的手牌看一遍，再给每人重新发回一张。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_entertainer",
@@ -548,8 +500,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "none",
-      "needs_guess_sane": false,
-      "flavor": "摸鱼搭子平时没事，但领导（5 点以上）在场时必须赶紧打出去，不能留在手里。"
+      "needs_guess_sane": false
     },
     {
       "id": "shoggoth",
@@ -566,8 +517,7 @@
       "needs_target_sane": "none",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "通宵赶出的 PPT，手里有领导（5 点以上）撑腰时甩出来直接赢下这一局。"
+      "needs_guess_insane": false
     },
     {
       "id": "the_dilettante",
@@ -582,8 +532,7 @@
       "insane_summary": null,
       "insane_text": null,
       "needs_target_sane": "none",
-      "needs_guess_sane": false,
-      "flavor": "老板的亲戚是你最大的靠山（8 点），一旦把他推出去（打出或弃掉）本局就出局。"
+      "needs_guess_sane": false
     },
     {
       "id": "cthulhu",
@@ -600,8 +549,7 @@
       "needs_target_sane": "none",
       "needs_target_insane": "none",
       "needs_guess_sane": false,
-      "needs_guess_insane": false,
-      "flavor": "辞职信：弃牌区里已有 2 张以上内卷卡时递出就是提桶跑路、财务自由，直接赢下整场游戏；没卷够就递只是本局出局。"
+      "needs_guess_insane": false
     }
   ]
 }

@@ -48,10 +48,21 @@ def state_theme(state: dict[str, Any] | None) -> str:
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     with tmp.open("w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    for attempt in range(25):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 24:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.015)
 
 
 def read_game_state(state_path: Path = GAME_STATE_PATH) -> dict[str, Any]:
@@ -187,7 +198,6 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
             "id": "human",
             "name": human_name,
             "is_human": True,
-            "personality": theme_meta["human_personality"],
             "model": "human",
             "sane_tokens": 0,
             "insane_tokens": 0,
@@ -197,7 +207,6 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
             "protected": False,
             "elimination_immune": False,
             "private_notes": [],
-            "last_banter": "",
         }
     ]
     for i, c in enumerate(cpus_cfg[:3], start=1):
@@ -207,8 +216,7 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
                 "id": cid,
                 "name": (c.get("name") or f"CPU {i}").strip(),
                 "is_human": False,
-                "personality": c.get("personality") or default_cpus[i - 1]["personality"],
-                "model": c.get("model") or "flash",
+                "model": c.get("model") or "nn_easy",
                 "sane_tokens": 0,
                 "insane_tokens": 0,
                 "hand": [],
@@ -217,7 +225,6 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
                 "protected": False,
                 "elimination_immune": False,
                 "private_notes": [],
-                "last_banter": "",
             }
         )
 
@@ -225,7 +232,6 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
         "match_id": f"match_{int(time.time())}_{random.randint(1000, 9999)}",
         "theme": tid,
         "sanity_check_stop_on_insane": bool(config.get("sanity_check_stop_on_insane", True)),
-        "enable_banter": bool(config.get("enable_banter", True)),
         "round": 0,
         "phase": "round_ready",
         "status_banner": themes.t(tid, "match_init_banner"),
@@ -270,7 +276,6 @@ def start_new_round(state: dict[str, Any], seed: int | None = None) -> None:
         p["protected"] = False
         p["elimination_immune"] = False
         p["private_notes"] = []
-        p["last_banter"] = ""
 
     state["current_player_idx"] = state["starting_player_idx"]
     state["phase"] = "turn_start"
@@ -578,7 +583,6 @@ def start_turn(state: dict[str, Any]) -> dict[str, Any]:
 
     state["turn_number"] += 1
     player["protected"] = False
-    player["last_banter"] = ""
 
     # R'lyeh Insane: at the start of your next turn (BEFORE Sanity Check), you may end the round!
     if state["rlyeh_owner"] == player["id"]:
@@ -728,9 +732,6 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
         return {"ok": False, "error": f"Not {player_id}'s turn."}
 
     player = get_player(state, player_id)
-    banter = (move.get("banter") or "").strip() if state.get("enable_banter", True) else ""
-    if banter:
-        player["last_banter"] = banter[:180]
 
     phase = state["phase"]
 
@@ -834,8 +835,6 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
     player["discards"].append(card_id)
     info = card_info(card_id, tid)
     mode_tag = themes.t(tid, "mode_tag_insane" if mode == "insane" else "mode_tag_sane")
-    if banter:
-        add_log(state, themes.t(tid, "banter_log", name=player["name"], banter=banter), kind="banter", actor=player["id"])
 
     target = get_player(state, target_id) if target_id else None
 
@@ -1290,7 +1289,6 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
             "id": p["id"],
             "name": p["name"],
             "is_human": p["is_human"],
-            "personality": p["personality"],
             "model": p["model"],
             "sane_tokens": p["sane_tokens"],
             "insane_tokens": p["insane_tokens"],
@@ -1303,7 +1301,6 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
             "discard_sum": discard_value_sum(p),
             "hand_count": len(p["hand"]),
             "is_current_turn": idx == state["current_player_idx"] and not reveal_all,
-            "last_banter": p["last_banter"],
         }
         if is_self or reveal_all:
             p_view["hand"] = [card_info(c, tid) for c in p["hand"]]
@@ -1322,7 +1319,6 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
         "themes": themes.get_all_themes_payload(),
         "viewer_id": viewer_id,
         "sanity_check_stop_on_insane": state.get("sanity_check_stop_on_insane", True),
-        "enable_banter": state.get("enable_banter", True),
         "round": state["round"],
         "turn_number": state["turn_number"],
         "phase": state["phase"],
@@ -1345,6 +1341,7 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
         "public_log": state["public_log"][-40:],
         "round_result": state["round_result"],
         "match_winner": state["match_winner"],
+        "presentation": state.get("presentation"),
         "catalog": themes.get_catalog(tid),
         "default_cpus": theme_data["meta"]["default_cpus"],
         "updated_at": state["updated_at"],
@@ -1527,7 +1524,7 @@ def main() -> None:
                     {
                         "match_id": state["match_id"],
                         "players": [
-                            {"id": p["id"], "name": p["name"], "model": p["model"], "personality": p["personality"]}
+                            {"id": p["id"], "name": p["name"], "model": p["model"]}
                             for p in state["players"]
                         ],
                     },
