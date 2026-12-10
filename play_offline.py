@@ -2,35 +2,36 @@
 """
 Standalone 100% Offline Launcher for 《年终述职》 (PyTorch NN Opponents — Zero API Keys!).
 
-Starts both:
-1. Local HTTP Web UI server (http://127.0.0.1:8765)
-2. Background Python RefereeController powered by local CPU PyTorch models (models/ppo_*.pt)
+Starts both in one process (connected via in-memory GameSession + asyncio.Queue):
+1. Background asyncio RefereeController powered by local CPU PyTorch models (models/ppo_*.pt)
+2. Local HTTP Web UI server (http://127.0.0.1:8765)
 
 Usage:
     python play_offline.py
-    python play_offline.py --port 8765 --default-difficulty nn_hard
+    python play_offline.py --port 8765 --default-difficulty nn_easy
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
 import webbrowser
 
-import engine
+from game_session import GameSession
 from referee_runner import RefereeController
 from rl.nn_agent import MODELS_DIR, make_nn_agent_factory
-from server import GameHTTPHandler
+from server import make_server
 
 
 def _start_referee_thread(
     *,
+    session: GameSession,
     models_dir: Path,
     default_checkpoint: str,
     stop_flag: threading.Event,
+    ready_flag: threading.Event,
 ) -> threading.Thread:
     def _runner() -> None:
         loop = asyncio.new_event_loop()
@@ -49,12 +50,12 @@ def _start_referee_thread(
         )
         ctrl = RefereeController(
             agent_factory=factory,
+            session=session,
             log_fn=lambda msg: print(msg, flush=True),
             cpu_timeout_s=10.0,
-            poll_interval_s=0.15,
         )
         try:
-            loop.run_until_complete(ctrl.run_forever(process_existing=False, stop_event=stop_evt))
+            loop.run_until_complete(ctrl.run(stop_event=stop_evt, ready_flag=ready_flag))
         finally:
             loop.close()
 
@@ -88,26 +89,29 @@ def main() -> None:
             "Run `python rl/train_ppo.py` first to train the local PyTorch models."
         )
 
-    engine.STATE_DIR.mkdir(parents=True, exist_ok=True)
-    engine.init_lobby_view()
-
+    session = GameSession()
     stop_flag = threading.Event()
+    ready_flag = threading.Event()
     _start_referee_thread(
+        session=session,
         models_dir=MODELS_DIR,
         default_checkpoint=default_ckpt,
         stop_flag=stop_flag,
+        ready_flag=ready_flag,
     )
+    if not ready_flag.wait(timeout=5.0):
+        raise SystemExit("Timed out waiting for referee event loop to start.")
 
     url = f"http://{args.host}:{args.port}"
-    httpd = ThreadingHTTPServer((args.host, args.port), GameHTTPHandler)
     print(f"《年终述职》 Offline NN Mode running at {url} (Ctrl+C to stop)", flush=True)
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
+    httpd = make_server(args.host, args.port, session)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping offline server...", flush=True)
+        print("\nShutting down...", flush=True)
     finally:
         stop_flag.set()
         httpd.server_close()

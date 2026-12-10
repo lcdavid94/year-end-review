@@ -3,16 +3,14 @@
 Drop-in PyTorch neural-network agent factory for RefereeController.
 
 Runs inference on CPU (<1ms per move, zero API calls), supports Easy / Medium / Hard
-checkpoints + optional temperature scaling, and works directly with referee_runner.py.
+checkpoints + optional temperature scaling, and reads directly from the in-memory state.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
-import engine
 from rl.encoding import (
     action_idx_to_move,
     choose_tillinghast_redistribution,
@@ -33,7 +31,6 @@ DIFFICULTY_DEFAULTS: dict[str, tuple[str, float, bool]] = {
 def make_nn_agent_factory(
     *,
     models_dir: Path = MODELS_DIR,
-    state_path: Path = engine.GAME_STATE_PATH,
     default_checkpoint: str = "ppo_hard.pt",
     temperature: float | None = None,
     greedy: bool | None = None,
@@ -57,9 +54,7 @@ def make_nn_agent_factory(
         eff_greedy = greedy if greedy is not None else def_greedy
         net = _get_model(ckpt_name)
 
-        async def call_turn(view: dict[str, Any]) -> dict[str, Any]:
-            player_id = view["you"]
-            state = engine.read_game_state(state_path)
+        async def call_turn(state: dict[str, Any], player_id: str) -> dict[str, Any]:
             if state["phase"] == "awaiting_tillinghast_redistribute":
                 return choose_tillinghast_redistribution(state, player_id)
             obs = encode_observation(state, player_id)

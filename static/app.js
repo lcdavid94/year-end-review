@@ -1,8 +1,10 @@
 let currentState = null;
 let prevStateSnapshot = null;
-let lastSeenUpdatedAt = null;
+let lastSeenSessionId = null;
+let lastSeenVersion = -1;
 let forceLobby = false;
 let pendingSubmission = false;
+let submitSafetyTimer = null;
 
 // Theme / localization state (loaded from /api/state -> state.themes)
 let themesMap = {};
@@ -1152,11 +1154,43 @@ function renderActionControls(state, interactiveNow = false) {
   }
 }
 
+function clearSubmitSafetyTimer() {
+  if (submitSafetyTimer !== null) {
+    clearTimeout(submitSafetyTimer);
+    submitSafetyTimer = null;
+  }
+}
+
 async function submitMove(movePayload) {
   if (pendingSubmission) return;
   pendingSubmission = true;
+  const submittedVersion = lastSeenVersion;
   if (currentState) renderActionControls(currentState, true);
-  await postJson("/api/move", movePayload);
+
+  clearSubmitSafetyTimer();
+  submitSafetyTimer = setTimeout(() => {
+    submitSafetyTimer = null;
+    if (pendingSubmission && lastSeenVersion === submittedVersion) {
+      pendingSubmission = false;
+      if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
+    }
+  }, 8000);
+
+  try {
+    const res = await postJson("/api/move", movePayload);
+    if (!res || !res.ok) {
+      clearSubmitSafetyTimer();
+      pendingSubmission = false;
+      const errText = (res && res.error) || "出牌被拒绝，请重新选择。";
+      setText("status-text", errText);
+      if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
+    }
+  } catch (err) {
+    clearSubmitSafetyTimer();
+    pendingSubmission = false;
+    setText("status-text", "提交失败，请重试。");
+    if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
+  }
 }
 
 function renderCardGuide(catalog, themeId = null) {
@@ -1220,6 +1254,7 @@ function renderState(state) {
     !hideResultOverlay &&
     Boolean(state.is_your_turn);
 
+  clearSubmitSafetyTimer();
   pendingSubmission = false;
   currentState = state;
 
@@ -1234,7 +1269,8 @@ function renderState(state) {
   if (state.catalog) renderCardGuide(state.catalog, getActiveThemeId());
   renderLobby(state);
 
-  document.getElementById("status-text").textContent = state.status_banner || (isZhTheme() ? "就绪" : "Ready");
+  document.getElementById("status-text").textContent =
+    state.last_error || state.status_banner || (isZhTheme() ? "就绪" : "Ready");
   const dot = document.getElementById("status-dot");
   dot.classList.remove("thinking", "your-turn");
   if (interactiveNow) {
@@ -1281,9 +1317,16 @@ async function pollState() {
   try {
     const res = await fetch("/api/state", { cache: "no-store" });
     const data = await res.json();
-    if (data.updated_at !== lastSeenUpdatedAt) {
-      lastSeenUpdatedAt = data.updated_at;
+    const sessionChanged = Boolean(data.session_id && data.session_id !== lastSeenSessionId);
+    if (sessionChanged) {
+      lastSeenSessionId = data.session_id;
+      lastSeenVersion = -1;
+    }
+    const ver = typeof data.state_version === "number" ? data.state_version : -1;
+    if (sessionChanged || ver > lastSeenVersion) {
+      lastSeenVersion = ver;
       const isReset =
+        sessionChanged ||
         !currentState ||
         data.phase === "lobby" ||
         data.match_id !== currentState.match_id;
@@ -1297,6 +1340,11 @@ async function pollState() {
   } catch (err) {
     document.getElementById("status-text").textContent = "Reconnecting to local server...";
   }
+}
+
+async function pollLoop() {
+  await pollState();
+  setTimeout(pollLoop, 250);
 }
 
 // Event Listeners
@@ -1352,5 +1400,4 @@ document.getElementById("modal-backdrop").onclick = () => {
   document.getElementById("card-guide-modal").classList.add("hidden");
 };
 
-pollState();
-setInterval(pollState, 250);
+pollLoop();

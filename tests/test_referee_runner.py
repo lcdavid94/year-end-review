@@ -1,10 +1,12 @@
+import copy
+import io
 import json
-from pathlib import Path
-import tempfile
 import unittest
 
 import engine
+from game_session import GameSession
 import referee_runner as rr
+from server import GameHTTPHandler
 
 
 def _run(coro):
@@ -16,28 +18,66 @@ def _run(coro):
         return stop.value
 
 
+class TestGameSession(unittest.TestCase):
+    def test_version_is_monotonic_and_views_are_immutable_snapshots(self) -> None:
+        session = GameSession()
+        v1 = session.get_view()
+        self.assertEqual(v1["phase"], "lobby")
+        self.assertEqual(v1["state_version"], 1)
+
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        engine.advance_until_input(state)
+        session.set_live_state(state)
+        v2 = session.publish(state, {"interactive": True}, commit=True)
+        self.assertEqual(v2["state_version"], 2)
+        self.assertIsNot(v1, v2)
+        self.assertEqual(v1["state_version"], 1)  # previous snapshot untouched
+
+        v3 = session.publish_error("Bad move")
+        self.assertEqual(v3["state_version"], 3)
+        self.assertEqual(v3["last_error"], "Bad move")
+        self.assertIsNone(v2["last_error"])
+
+    def test_preview_publish_does_not_overwrite_committed_state(self) -> None:
+        session = GameSession()
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["the_urchin", "the_boxer"]
+        session.set_live_state(state)
+        session.publish(state, {"interactive": True}, commit=True)
+
+        # Publish a preview copy with a mutated human hand (commit=False)
+        preview = copy.deepcopy(state)
+        preview["players"][0]["hand"] = ["the_fed"]
+        session.publish(preview, {"interactive": False}, commit=False)
+
+        # Validation must still validate against committed_state (the_urchin is legal, the_fed is NOT)
+        ok_bad, _ = session.validate_human_move({"card_id": "the_fed", "mode": "sane", "target": "cpu-1"})
+        self.assertFalse(ok_bad)
+        ok_good, err = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"})
+        self.assertTrue(ok_good, f"Expected legal move against committed_state, got {err}")
+
+        # Double-submit while pending must be rejected
+        ok_dup, err_dup = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"})
+        self.assertFalse(ok_dup)
+        self.assertIn("already", (err_dup or "").lower())
+
+
 class TestRefereeRunner(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.tmp_dir = Path(self.tmp.name)
-        self.state_path = self.tmp_dir / "game_state.json"
-        self.human_view_path = self.tmp_dir / "human_view.json"
-        self.inbox_path = self.tmp_dir / "event_inbox.json"
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
     def _make_controller(self, agent_factory) -> rr.RefereeController:
+        session = GameSession()
         return rr.RefereeController(
             agent_factory=agent_factory,
+            session=session,
             log_fn=lambda _msg: None,
-            state_path=self.state_path,
-            human_view_path=self.human_view_path,
-            inbox_path=self.inbox_path,
             cpu_timeout_s=None,
-            poll_interval_s=0.01,
             pace_scale=0.0,
         )
+
+    def _assert_committed_matches_live(self, ctrl: rr.RefereeController) -> None:
+        self.assertIsNotNone(ctrl.state)
+        self.assertEqual(ctrl.session.committed_state, ctrl.state)
 
     def test_new_game_spawns_cpus_and_preserves_privacy(self) -> None:
         spawned: list[tuple[str, str]] = []
@@ -45,10 +85,8 @@ class TestRefereeRunner(unittest.TestCase):
         def factory(player_id: str, model: str):
             spawned.append((player_id, model))
 
-            async def call_turn(view: dict):
-                for p in view["players"]:
-                    self.assertNotIn("hand", p)
-                return rr.build_fallback_move(view)
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
 
             return call_turn
 
@@ -56,7 +94,6 @@ class TestRefereeRunner(unittest.TestCase):
         resp = _run(
             ctrl.handle_event(
                 {
-                    "event_id": "evt_1",
                     "type": "new_game",
                     "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
@@ -66,14 +103,17 @@ class TestRefereeRunner(unittest.TestCase):
 
         self.assertEqual(len(spawned), 3)
         self.assertEqual(resp["awaiting"], "human")
-        self.assertTrue(self.human_view_path.exists())
-        hv = json.loads(self.human_view_path.read_text(encoding="utf-8"))
+        hv = ctrl.session.get_view()
         self.assertEqual(hv["round"], 1)
+        for p in hv["players"]:
+            if p["id"] != "human" and hv["phase"] not in ("round_over", "match_over"):
+                self.assertNotIn("hand", p)
+        self._assert_committed_matches_live(ctrl)
 
-    def test_human_move_drives_round_forward(self) -> None:
+    def test_human_move_drives_round_forward_and_commits_state(self) -> None:
         def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return rr.build_fallback_move(view)
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
 
             return call_turn
 
@@ -81,7 +121,6 @@ class TestRefereeRunner(unittest.TestCase):
         _run(
             ctrl.handle_event(
                 {
-                    "event_id": "evt_new",
                     "type": "new_game",
                     "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
@@ -89,7 +128,7 @@ class TestRefereeRunner(unittest.TestCase):
             )
         )
 
-        hv = json.loads(self.human_view_path.read_text(encoding="utf-8"))
+        hv = ctrl.session.get_view()
         if hv["phase"] == "awaiting_move" and hv["is_your_turn"]:
             legal = hv["legal_moves"][0]
             human_move = {
@@ -98,18 +137,15 @@ class TestRefereeRunner(unittest.TestCase):
                 "target": legal["valid_targets"][0] if legal["valid_targets"] else None,
                 "guess": legal["guess_options"][0] if legal["guess_options"] else None,
             }
-            resp = _run(
-                ctrl.handle_event(
-                    {"event_id": "evt_hm", "type": "human_move", "payload": human_move}
-                )
-            )
+            resp = _run(ctrl.handle_event({"type": "human_move", "payload": human_move}))
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["awaiting"], "human")
+            self._assert_committed_matches_live(ctrl)
 
-    def test_never_auto_advances_round_over(self) -> None:
+    def test_rejected_human_move_bumps_version_and_sets_last_error(self) -> None:
         def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return rr.build_fallback_move(view)
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
 
             return call_turn
 
@@ -117,7 +153,31 @@ class TestRefereeRunner(unittest.TestCase):
         _run(
             ctrl.handle_event(
                 {
-                    "event_id": "evt_1",
+                    "type": "new_game",
+                    "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
+                },
+                seed=7,
+            )
+        )
+        ver_before = ctrl.session.get_view()["state_version"]
+        res = _run(ctrl.handle_event({"type": "human_move", "payload": {"card_id": "nonexistent", "mode": "sane"}}))
+        self.assertFalse(res["ok"])
+        view_after = ctrl.session.get_view()
+        self.assertGreater(view_after["state_version"], ver_before)
+        self.assertTrue(view_after["last_error"])
+        self.assertFalse(ctrl.session.human_move_pending)
+
+    def test_never_auto_advances_round_over(self) -> None:
+        def factory(player_id: str, model: str):
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
+
+            return call_turn
+
+        ctrl = self._make_controller(factory)
+        _run(
+            ctrl.handle_event(
+                {
                     "type": "new_game",
                     "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
@@ -125,23 +185,24 @@ class TestRefereeRunner(unittest.TestCase):
             )
         )
 
-        state = engine.read_game_state(self.state_path)
-        engine.resolve_round_end(state, "Test round end", forced_winner_id="human")
-        engine.save_game_state(state, self.state_path, self.human_view_path)
+        assert ctrl.state is not None
+        engine.resolve_round_end(ctrl.state, "Test round end", forced_winner_id="human")
 
         resp = _run(ctrl.drive_cpu_turns())
         self.assertEqual(resp["phase"], "round_over")
         self.assertEqual(resp["awaiting"], "human")
         self.assertEqual(resp["round"], 1)
+        self._assert_committed_matches_live(ctrl)
 
-        resp2 = _run(ctrl.handle_event({"event_id": "evt_2", "type": "next_round", "payload": {}}))
+        resp2 = _run(ctrl.handle_event({"type": "next_round", "payload": {}}))
         self.assertEqual(resp2["round"], 2)
         self.assertEqual(resp2["awaiting"], "human")
+        self._assert_committed_matches_live(ctrl)
 
     def test_return_lobby_clears_cpus_and_resets_view(self) -> None:
         def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return rr.build_fallback_move(view)
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
 
             return call_turn
 
@@ -149,7 +210,6 @@ class TestRefereeRunner(unittest.TestCase):
         _run(
             ctrl.handle_event(
                 {
-                    "event_id": "evt_1",
                     "type": "new_game",
                     "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
                 },
@@ -158,21 +218,16 @@ class TestRefereeRunner(unittest.TestCase):
         )
         self.assertEqual(len(ctrl.cpu_agents), 3)
 
-        resp = _run(ctrl.handle_event({"event_id": "evt_lobby", "type": "return_lobby", "payload": {}}))
+        resp = _run(ctrl.handle_event({"type": "return_lobby", "payload": {}}))
         self.assertEqual(resp["phase"], "lobby")
         self.assertEqual(len(ctrl.cpu_agents), 0)
-        hv = json.loads(self.human_view_path.read_text(encoding="utf-8"))
-        self.assertEqual(hv["phase"], "lobby")
+        self.assertEqual(ctrl.session.get_view()["phase"], "lobby")
+        self.assertIsNone(ctrl.session.committed_state)
 
     def test_illegal_move_falls_back_cleanly(self) -> None:
         def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return {
-                    "card_id": "nonexistent_card",
-                    "mode": "sane",
-                    "target": None,
-                    "guess": None,
-                }
+            async def call_turn(state: dict, pid: str):
+                return {"card_id": "nonexistent_card", "mode": "sane", "target": None, "guess": None}
 
             return call_turn
 
@@ -182,92 +237,49 @@ class TestRefereeRunner(unittest.TestCase):
         state["current_player_idx"] = 1
         state["phase"] = "turn_start"
         engine.advance_until_input(state)
-        engine.save_game_state(state, self.state_path, self.human_view_path)
+        ctrl._set_state(state)
         ctrl._spawn_all_cpus(state)
 
         resp = _run(ctrl.drive_cpu_turns())
         self.assertEqual(resp["awaiting"], "human")
+        self._assert_committed_matches_live(ctrl)
 
     def test_build_fallback_move_all_phases(self) -> None:
-        rlyeh_mv = rr.build_fallback_move({"phase": "awaiting_rlyeh_decision", "legal_moves": []})
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_rlyeh_decision"
+        rlyeh_mv = rr.build_fallback_move(state, "human")
         self.assertIs(rlyeh_mv["end_round"], False)
 
-        till_mv = rr.build_fallback_move(
-            {
-                "phase": "awaiting_tillinghast_redistribute",
-                "legal_moves": [
-                    {
-                        "action": "tillinghast_redistribute",
-                        "targets": ["cpu-2", "human"],
-                        "pool": ["nurse", "investigator", "the_sailor"],
-                    }
-                ],
-            }
-        )
-        self.assertEqual(till_mv["assignments"], {"cpu-2": "nurse", "human": "investigator"})
+        state["phase"] = "awaiting_tillinghast_redistribute"
+        state["pending_tillinghast"] = {
+            "targets": [{"player_id": "cpu-2"}, {"player_id": "cpu-3"}],
+            "pool": ["the_fed", "investigators", "the_sailor"],
+        }
+        till_mv = rr.build_fallback_move(state, "human")
+        self.assertEqual(till_mv["assignments"], {"cpu-2": "the_fed", "cpu-3": "investigators"})
 
-        move_mv = rr.build_fallback_move(
-            {
-                "phase": "awaiting_move",
-                "legal_moves": [
-                    {"card_id": "the_dilettante", "mode": "sane", "valid_targets": [], "guess_options": []},
-                    {"card_id": "investigator", "mode": "sane", "valid_targets": ["human"], "guess_options": [0, 2, 5]},
-                ],
-            }
-        )
-        self.assertEqual(move_mv["card_id"], "investigator")
-        self.assertEqual(move_mv["target"], "human")
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["the_dilettante", "investigators"]
+        move_mv = rr.build_fallback_move(state, "human")
+        self.assertEqual(move_mv["card_id"], "investigators")
         self.assertEqual(move_mv["guess"], 5)
-
-    def test_poll_once_reads_inbox_and_deduplicates(self) -> None:
-        def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return rr.build_fallback_move(view)
-
-            return call_turn
-
-        ctrl = self._make_controller(factory)
-        self.assertIsNone(_run(ctrl.poll_once()))
-
-        engine.write_json_atomic(
-            self.inbox_path,
-            {
-                "event_id": "poll_1",
-                "type": "new_game",
-                "payload": {"human_name": "老王", "cpus": engine.DEFAULT_CPUS},
-            },
-        )
-        res1 = _run(ctrl.poll_once())
-        self.assertIsNotNone(res1)
-        self.assertEqual(ctrl.last_event_id, "poll_1")
-        self.assertEqual(len(ctrl.cpu_agents), 3)
-
-        self.assertIsNone(_run(ctrl.poll_once()))
-
-        engine.write_json_atomic(
-            self.inbox_path,
-            {"event_id": "poll_2", "type": "return_lobby", "payload": {}},
-        )
-        res2 = _run(ctrl.poll_once())
-        self.assertEqual(res2["phase"], "lobby")
-        self.assertEqual(ctrl.last_event_id, "poll_2")
-        self.assertEqual(len(ctrl.cpu_agents), 0)
 
     def test_paced_targeted_move_publishes_exact_target_highlight_and_dialogs(self) -> None:
         published_beats: list[dict] = []
 
         def factory(player_id: str, model: str):
-            async def call_turn(view: dict):
-                return rr.build_fallback_move(view)
+            async def call_turn(state: dict, pid: str):
+                return rr.build_fallback_move(state, pid)
 
             return call_turn
 
         ctrl = self._make_controller(factory)
         orig_publish = ctrl._publish_beat
 
-        def spy_publish(state, presentation, persist_game_state=False):
-            published_beats.append(dict(presentation))
-            return orig_publish(state, presentation, persist_game_state=persist_game_state)
+        def spy_publish(state, presentation, *, commit=False, last_error=None):
+            published_beats.append(dict(presentation or {}))
+            return orig_publish(state, presentation, commit=commit, last_error=last_error)
 
         ctrl._publish_beat = spy_publish  # type: ignore[method-assign]
 
@@ -277,7 +289,7 @@ class TestRefereeRunner(unittest.TestCase):
         state["phase"] = "awaiting_move"
         state["players"][0]["hand"] = ["investigators", "the_musician"]
         state["players"][3]["hand"] = ["the_boxer"]
-        engine.save_game_state(state, self.state_path, self.human_view_path)
+        ctrl._set_state(state)
         ctrl._spawn_all_cpus(state)
 
         res = _run(
@@ -294,6 +306,98 @@ class TestRefereeRunner(unittest.TestCase):
             self.assertEqual(b["target_highlight_id"], "cpu-3")
         self.assertTrue(any((b.get("seat_dialogs") or {}).get("human", {}).get("kind") == "ask" for b in target_beats))
         self.assertTrue(any((b.get("seat_dialogs") or {}).get("cpu-3", {}).get("kind") == "yes" for b in target_beats))
+
+
+class _InMemoryHTTPResult:
+    def __init__(self) -> None:
+        self.status = 0
+        self.body = io.BytesIO()
+
+
+def _invoke_handler(session: GameSession, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    res = _InMemoryHTTPResult()
+
+    class _DummyServer:
+        pass
+
+    srv = _DummyServer()
+    srv.session = session  # type: ignore[attr-defined]
+
+    handler = object.__new__(GameHTTPHandler)
+    handler.server = srv  # type: ignore[assignment]
+    handler.path = path
+    handler.headers = {"Content-Length": str(len(raw))}  # type: ignore[assignment]
+    handler.rfile = io.BytesIO(raw)
+    handler.wfile = res.body
+
+    def _send_response(code, _message=None):
+        res.status = int(code)
+
+    handler.send_response = _send_response  # type: ignore[method-assign]
+    handler.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+    handler.end_headers = lambda: None  # type: ignore[method-assign]
+
+    if method == "GET":
+        handler.do_GET()
+    else:
+        handler.do_POST()
+    return res.status, json.loads(res.body.getvalue().decode("utf-8"))
+
+
+class TestHTTPServerEndpoints(unittest.TestCase):
+    def test_http_move_validation_rejection_double_submit_and_accept(self) -> None:
+        session = GameSession()
+        submitted: list[dict] = []
+
+        class _FakeLoop:
+            def call_soon_threadsafe(self, fn, *args):
+                fn(*args)
+
+        class _FakeQueue:
+            def put_nowait(self, item):
+                submitted.append(item)
+
+        session.attach_loop(_FakeLoop(), _FakeQueue())  # type: ignore[arg-type]
+
+        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["investigators", "the_urchin"]
+        state["players"][1]["hand"] = ["the_boxer"]
+        session.set_live_state(state)
+        session.publish(state, {"interactive": True}, commit=True)
+        ver_before = session.get_view()["state_version"]
+
+        # 0. GET /api/state returns current view with monotonic version
+        code, view = _invoke_handler(session, "GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(view["state_version"], ver_before)
+
+        # 1. Illegal card -> 400, state_version unchanged
+        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "nonexistent", "mode": "sane"})
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(session.get_view()["state_version"], ver_before)
+
+        # 2. Invalid guess -> 400
+        code, body = _invoke_handler(
+            session, "POST", "/api/move", {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": "abc"}
+        )
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+
+        # 3. Legal move -> 200 and queued
+        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "the_urchin", "mode": "sane"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0]["type"], "human_move")
+
+        # 4. Double submit while pending -> 400
+        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "the_urchin", "mode": "sane"})
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
 
 
 if __name__ == "__main__":

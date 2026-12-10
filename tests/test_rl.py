@@ -164,6 +164,7 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
             self.assertIsInstance(mv, dict)
 
     def test_nn_agent_factory_drives_referee_controller(self) -> None:
+        from game_session import GameSession
         from referee_runner import RefereeController
         from rl.model import PolicyValueMLP
         from rl.nn_agent import make_nn_agent_factory
@@ -176,21 +177,15 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
                 return stop.value
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            models_dir = tmp_dir / "models"
+            models_dir = Path(tmp) / "models"
             PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=64).save(models_dir / "ppo_hard.pt")
 
-            state_path = tmp_dir / "game_state.json"
-            hv_path = tmp_dir / "human_view.json"
-            inbox_path = tmp_dir / "event_inbox.json"
-
-            factory = make_nn_agent_factory(models_dir=models_dir, state_path=state_path)
+            session = GameSession()
+            factory = make_nn_agent_factory(models_dir=models_dir)
             ctrl = RefereeController(
                 agent_factory=factory,
+                session=session,
                 log_fn=lambda _m: None,
-                state_path=state_path,
-                human_view_path=hv_path,
-                inbox_path=inbox_path,
                 cpu_timeout_s=None,
                 pace_scale=0.0,
             )
@@ -201,12 +196,13 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
             ]
             resp = _run(
                 ctrl.handle_event(
-                    {"event_id": "nn_1", "type": "new_game", "payload": {"human_name": "老王", "cpus": cpus}},
+                    {"type": "new_game", "payload": {"human_name": "老王", "cpus": cpus}},
                     seed=21,
                 )
             )
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["awaiting"], "human")
+            self.assertEqual(session.committed_state, ctrl.state)
 
     def test_saved_checkpoints_load_with_weights_only_true(self) -> None:
         from rl.model import PolicyValueMLP

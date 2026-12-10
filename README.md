@@ -26,8 +26,9 @@ This starts the local web server and background referee at `http://127.0.0.1:876
 
 ## Project Structure
 
-- [play_offline.py](play_offline.py) — Single-command launcher (HTTP server + referee thread + local NN bots)
-- [server.py](server.py) — Local HTTP server serving `static/` and `/api/*`
+- [play_offline.py](play_offline.py) — Single entry point (HTTP server + in-memory `GameSession` + referee thread + local NN bots)
+- [game_session.py](game_session.py) — Thread-safe in-memory state, monotonic `state_version`, and synchronous move validation
+- [server.py](server.py) — HTTP handler & `make_server()` factory serving `static/` and `/api/*`
 - [engine.py](engine.py) — Deterministic 27-card rules engine & leak-proof player views
 - [referee_runner.py](referee_runner.py) — Async referee controller with backend-driven beat pacing
 - [themes.py](themes.py) & [themes/zh.json](themes/zh.json) — Chinese workplace card catalog & UI strings

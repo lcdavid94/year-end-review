@@ -15,18 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
-from pathlib import Path
+import threading
 import time
 from typing import Any, Awaitable, Callable
 
 import engine
+from game_session import GameSession
 import themes
 
-EVENT_INBOX_PATH = engine.STATE_DIR / "event_inbox.json"
 SUPPORTED_MODELS = {"nn_easy", "nn_medium", "nn_hard"}
 
-AgentCallable = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+AgentCallable = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 AgentFactory = Callable[[str, str], AgentCallable]
 
 
@@ -35,10 +34,10 @@ def normalize_model(model: str | None) -> str:
     return m if m in SUPPORTED_MODELS else "nn_easy"
 
 
-def build_fallback_move(view: dict[str, Any]) -> dict[str, Any]:
-    """Build a guaranteed-legal move from a compact CPU view so a match can never stall."""
-    phase = view.get("phase")
-    legal_moves = view.get("legal_moves") or []
+def build_fallback_move(state: dict[str, Any], player_id: str) -> dict[str, Any]:
+    """Build a guaranteed-legal move directly from game state so a match can never stall."""
+    phase = state.get("phase")
+    legal_moves = engine.compute_legal_moves(state, player_id)
 
     if phase == "awaiting_rlyeh_decision":
         return {"end_round": False}
@@ -74,46 +73,29 @@ def build_fallback_move(view: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def read_inbox_event(inbox_path: Path = EVENT_INBOX_PATH) -> dict[str, Any] | None:
-    if not inbox_path.exists():
-        return None
-    try:
-        data = json.loads(inbox_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("event_id"):
-            return data
-    except (OSError, json.JSONDecodeError):
-        return None
-    return None
-
-
 class RefereeController:
-    """Pure-Python controller bridging server.py's inbox, engine.py, and CPU agents."""
+    """Pure-Python controller bridging GameSession, engine.py, and local CPU agents."""
 
     def __init__(
         self,
         agent_factory: AgentFactory,
         *,
+        session: GameSession | None = None,
         log_fn: Callable[[str], None] = print,
-        state_path: Path = engine.GAME_STATE_PATH,
-        human_view_path: Path = engine.HUMAN_VIEW_PATH,
-        inbox_path: Path = EVENT_INBOX_PATH,
         cpu_timeout_s: float | None = 10.0,
-        poll_interval_s: float = 0.2,
         pace_scale: float = 1.0,
     ) -> None:
         self.agent_factory = agent_factory
+        self.session = session or GameSession()
         self.log = log_fn
-        self.state_path = state_path
-        self.human_view_path = human_view_path
-        self.inbox_path = inbox_path
         self.cpu_timeout_s = cpu_timeout_s
-        self.poll_interval_s = poll_interval_s
         self.pace_scale = pace_scale
 
+        self.state: dict[str, Any] | None = None
         self.cpu_agents: dict[str, AgentCallable] = {}
         self.cpu_configs: dict[str, dict[str, Any]] = {}
         self.theme_id: str = themes.DEFAULT_THEME
-        self.last_event_id: str | None = None
+        self._drive_task: asyncio.Task[Any] | None = None
 
     def _clear_cpu_agents(self) -> None:
         self.cpu_agents.clear()
@@ -136,32 +118,31 @@ class RefereeController:
             if not p.get("is_human"):
                 self._spawn_cpu_agent(p)
 
-    def _save(self, state: dict[str, Any]) -> None:
-        engine.save_game_state(state, state_path=self.state_path, human_view_path=self.human_view_path)
-
-    def _load(self) -> dict[str, Any]:
-        return engine.read_game_state(state_path=self.state_path)
+    def _set_state(self, state: dict[str, Any] | None) -> None:
+        self.state = state
+        self.session.set_live_state(state)
 
     async def _await_with_timeout(self, awaitable: Awaitable[Any]) -> Any:
         if self.cpu_timeout_s is None:
             return await awaitable
         return await asyncio.wait_for(awaitable, timeout=self.cpu_timeout_s)
 
-    async def _call_cpu_agent(self, cpu_id: str, view: dict[str, Any]) -> dict[str, Any]:
+    async def _call_cpu_agent(self, state: dict[str, Any], cpu_id: str) -> dict[str, Any]:
         agent_obj = self.cpu_agents.get(cpu_id)
         if agent_obj is None:
-            state = self._load()
             p = engine.get_player(state, cpu_id)
             agent_obj = self._spawn_cpu_agent(p)
 
         try:
-            res = await self._await_with_timeout(agent_obj(view))
+            res = await self._await_with_timeout(agent_obj(copy.deepcopy(state), cpu_id))
             if isinstance(res, dict):
                 return res
             raise ValueError(f"Expected dict from CPU agent, got {type(res).__name__}")
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.log(f"[Referee] {cpu_id} error ({exc}); using deterministic fallback.")
-            return build_fallback_move(view)
+            return build_fallback_move(state, cpu_id)
 
     async def _pause(self, seconds: float) -> None:
         if self.pace_scale > 0 and seconds > 0:
@@ -172,14 +153,11 @@ class RefereeController:
         state: dict[str, Any],
         presentation: dict[str, Any] | None = None,
         *,
-        persist_game_state: bool = False,
+        commit: bool = False,
+        last_error: str | None = None,
     ) -> None:
-        """Write a strictly leak-proof human_view.json snapshot for the current visual beat."""
-        state["presentation"] = presentation
-        state["updated_at"] = time.time()
-        if persist_game_state:
-            engine.write_json_atomic(self.state_path, state)
-        engine.write_json_atomic(self.human_view_path, engine.build_player_view(state, "human"))
+        """Publish a leak-proof human view snapshot to the in-memory GameSession."""
+        self.session.publish(state, presentation, commit=commit, last_error=last_error)
 
     async def _advance_until_input_paced(self, state: dict[str, Any]) -> None:
         """
@@ -194,7 +172,7 @@ class RefereeController:
         while state["phase"] == "turn_start" and guard < 16:
             guard += 1
             if engine.check_round_end(state):
-                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, persist_game_state=True)
+                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, commit=True)
                 return
 
             player = state["players"][state["current_player_idx"]]
@@ -222,7 +200,7 @@ class RefereeController:
                         "card": None,
                     },
                 },
-                persist_game_state=True,
+                commit=True,
             )
             await self._pause(1.3)
 
@@ -237,7 +215,7 @@ class RefereeController:
                         "hide_result_overlay": False,
                         "turn_ribbon": "★ 轮到你了" if player["is_human"] else "💭 思考中...",
                     },
-                    persist_game_state=True,
+                    commit=True,
                 )
                 return
 
@@ -333,14 +311,14 @@ class RefereeController:
                             "hide_result_overlay": True,
                             "sanity_check_id": None,
                         },
-                        persist_game_state=True,
+                        commit=True,
                     )
                     await self._pause(2.6)
                     if engine.check_round_end(state):
                         self._publish_beat(
                             state,
                             {"interactive": False, "hide_result_overlay": False},
-                            persist_game_state=True,
+                            commit=True,
                         )
                         return
                     state["current_player_idx"] = engine.next_active_idx(state, state["current_player_idx"])
@@ -356,7 +334,7 @@ class RefereeController:
                         kind="sanity_pass",
                         actor=player["id"],
                     )
-                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, persist_game_state=True)
+                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
                     await self._pause(1.5)
                 else:
                     engine.add_log(
@@ -365,13 +343,13 @@ class RefereeController:
                         kind="sanity_pass",
                         actor=player["id"],
                     )
-                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, persist_game_state=True)
+                    self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
                     await self._pause(1.4)
 
             # Deck empty after Sanity Check -> showdown
             if not state["deck"]:
                 engine.resolve_round_end(state, themes.t(tid, "reason_deck_after_sanity"))
-                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, persist_game_state=True)
+                self._publish_beat(state, {"interactive": False, "hide_result_overlay": False}, commit=True)
                 return
 
             # Beat 3: Draw card
@@ -387,7 +365,7 @@ class RefereeController:
                         "hide_result_overlay": False,
                         "turn_ribbon": "★ 轮到你了",
                     },
-                    persist_game_state=True,
+                    commit=True,
                 )
             else:
                 state["status_banner"] = f"{player['name']} 摸了一张牌..."
@@ -403,7 +381,7 @@ class RefereeController:
                             "card": None,
                         },
                     },
-                    persist_game_state=True,
+                    commit=True,
                 )
                 await self._pause(1.2)
             return
@@ -527,7 +505,7 @@ class RefereeController:
             self._publish_beat(
                 state,
                 {"interactive": False, "hide_result_overlay": False},
-                persist_game_state=True,
+                commit=True,
             )
             if not is_end:
                 await self._pause(1.8)
@@ -655,17 +633,16 @@ class RefereeController:
                     "is_elim": had_elim,
                 },
             },
-            persist_game_state=False,
+            commit=False,
         )
-        # Persist the authoritative state to disk (while human_view holds the clean resolution beat)
-        engine.write_json_atomic(self.state_path, state)
+        # Beat 7 resolution preview (do NOT overwrite committed_state with preview!)
         await self._pause(2.8 if had_elim else 2.0)
 
         if is_end:
             self._publish_beat(
                 state,
                 {"interactive": False, "hide_result_overlay": False},
-                persist_game_state=True,
+                commit=True,
             )
             return res
 
@@ -678,7 +655,7 @@ class RefereeController:
                     "hide_result_overlay": False,
                     "turn_ribbon": "★ 轮到你了" if cur["is_human"] else "★ 行动中",
                 },
-                persist_game_state=True,
+                commit=True,
             )
             return res
 
@@ -688,7 +665,9 @@ class RefereeController:
 
     async def drive_cpu_turns(self) -> dict[str, Any]:
         """Run consecutive CPU turns until human input is needed (your turn, round_over, or match_over)."""
-        state = self._load()
+        if self.state is None:
+            return {"ok": False, "error": "No active match"}
+        state = self.state
         self.theme_id = engine.state_theme(state)
         if state["phase"] == "turn_start":
             await self._advance_until_input_paced(state)
@@ -698,7 +677,6 @@ class RefereeController:
         while resp["awaiting"] == "cpu" and guard < 64:
             guard += 1
             cpu_id = resp["current_player_id"]
-            view = resp["next_cpu_view"]
             cpu_player = engine.get_player(state, cpu_id)
 
             # Beat 4: Show "Thinking..." BEFORE calling the model!
@@ -713,7 +691,7 @@ class RefereeController:
                 },
             )
             t0 = time.monotonic()
-            move = await self._call_cpu_agent(cpu_id, view)
+            move = await self._call_cpu_agent(state, cpu_id)
             elapsed = time.monotonic() - t0
             min_think = 1.0 * self.pace_scale
             if self.pace_scale > 0 and elapsed < min_think:
@@ -722,84 +700,158 @@ class RefereeController:
             res = await self._apply_move_paced(state, cpu_id, move)
             if not res.get("ok"):
                 self.log(f"[Referee] {cpu_id} move rejected ({res.get('error')}); using deterministic fallback.")
-                fallback = build_fallback_move(view)
+                fallback = build_fallback_move(state, cpu_id)
                 res = await self._apply_move_paced(state, cpu_id, fallback)
                 if not res.get("ok"):
                     raise RuntimeError(f"Fallback move rejected for {cpu_id}: {res}")
 
             resp = engine._build_step_response(state)
 
+        # Ensure authoritative state is committed whenever we stop waiting for human input
+        if state["phase"] in (
+            "awaiting_move",
+            "awaiting_rlyeh_decision",
+            "awaiting_tillinghast_redistribute",
+            "round_over",
+            "match_over",
+        ):
+            cur = state["players"][state["current_player_idx"]]
+            is_end = state["phase"] in ("round_over", "match_over")
+            self._publish_beat(
+                state,
+                {
+                    "interactive": bool(cur["is_human"]) and not is_end,
+                    "hide_result_overlay": False,
+                    "turn_ribbon": "★ 轮到你了" if (cur["is_human"] and not is_end) else None,
+                },
+                commit=True,
+            )
+
         return resp
 
     async def handle_event(self, event: dict[str, Any], *, seed: int | None = None) -> dict[str, Any]:
         etype = event.get("type")
         payload = event.get("payload") or {}
-        self.log(f"[Referee] Handling event {etype} ({event.get('event_id')})")
+        self.log(f"[Referee] Handling event {etype}")
 
         if etype == "new_game":
             state = engine.create_match(payload, seed=seed)
             self.theme_id = engine.state_theme(state)
-            self._save(state)
+            self._set_state(state)
+            self.session.clear_human_move_pending()
             self._spawn_all_cpus(state)
+            self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
             await self._advance_until_input_paced(state)
             return await self.drive_cpu_turns()
 
         if etype == "return_lobby":
             self._clear_cpu_agents()
+            self._set_state(None)
             target_theme = payload.get("theme") or self.theme_id
-            view = engine.init_lobby_view(human_view_path=self.human_view_path, theme_id=target_theme)
+            view = self.session.publish_lobby(theme_id=target_theme)
             return {"ok": True, "phase": view["phase"], "theme": view["theme"], "awaiting": "human"}
 
         if etype == "next_round":
-            if not self.state_path.exists():
+            if self.state is None:
                 return {"ok": False, "error": "No active match"}
-            state = self._load()
+            state = self.state
             if state["phase"] != "round_over":
                 self.log(f"[Referee] Ignoring next_round in phase '{state['phase']}'")
                 return engine._build_step_response(state)
             engine.start_new_round(state)
-            self._save(state)
+            self._publish_beat(state, {"interactive": False, "hide_result_overlay": True}, commit=True)
             await self._advance_until_input_paced(state)
             return await self.drive_cpu_turns()
 
         if etype == "human_move":
-            if not self.state_path.exists():
-                return {"ok": False, "error": "No active match"}
-            state = self._load()
-            res = await self._apply_move_paced(state, "human", payload)
-            if not res.get("ok"):
-                self.log(f"[Referee] Rejected human_move: {res.get('error')}")
-                return res
+            try:
+                if self.state is None:
+                    self.session.publish_error("No active match")
+                    return {"ok": False, "error": "No active match"}
+                state = self.state
+                res = await self._apply_move_paced(state, "human", payload)
+                if not res.get("ok"):
+                    err = res.get("error", "Illegal move")
+                    self.log(f"[Referee] Rejected human_move: {err}")
+                    self.session.publish_error(err)
+                    return res
+            finally:
+                self.session.clear_human_move_pending()
             return await self.drive_cpu_turns()
 
         self.log(f"[Referee] Unknown event type: {etype}")
         return {"ok": False, "error": f"Unknown event type: {etype}"}
 
-    async def poll_once(self) -> dict[str, Any] | None:
-        """Check inbox once and process a single new event if present."""
-        event = read_inbox_event(self.inbox_path)
-        if event and event["event_id"] != self.last_event_id:
-            self.last_event_id = event["event_id"]
+    async def _cancel_drive_task(self) -> None:
+        if self._drive_task is not None and not self._drive_task.done():
+            self._drive_task.cancel()
             try:
-                return await self.handle_event(event)
-            except Exception as exc:
-                self.log(f"[Referee] Error handling {event.get('type')}: {exc}")
-                return {"ok": False, "error": str(exc)}
-        return None
+                await self._drive_task
+            except asyncio.CancelledError:
+                pass
+        self._drive_task = None
 
-    async def run_forever(
+    async def _run_event_safe(self, event: dict[str, Any]) -> None:
+        try:
+            await self.handle_event(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log(f"[Referee] Error handling {event.get('type')}: {exc}")
+            self.session.publish_error(str(exc))
+
+    async def run(
         self,
         *,
-        process_existing: bool = False,
         stop_event: asyncio.Event | None = None,
+        ready_flag: threading.Event | None = None,
     ) -> None:
-        """Continuously poll state/event_inbox.json and process UI events."""
-        if not process_existing:
-            existing = read_inbox_event(self.inbox_path)
-            if existing:
-                self.last_event_id = existing["event_id"]
+        """Event-queue loop: control events (new_game / return_lobby) cancel any running CPU sequence."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.session.attach_loop(loop, queue)
+        if ready_flag is not None:
+            ready_flag.set()
 
-        self.log(f"[Referee] Polling {self.inbox_path} (after={self.last_event_id})...")
-        while stop_event is None or not stop_event.is_set():
-            await self.poll_once()
-            await asyncio.sleep(self.poll_interval_s)
+        self.log("[Referee] Listening on in-memory event queue...")
+        try:
+            while stop_event is None or not stop_event.is_set():
+                get_task = asyncio.create_task(queue.get())
+                wait_set: set[asyncio.Task[Any]] = {get_task}
+                stop_task: asyncio.Task[Any] | None = None
+                if stop_event is not None:
+                    stop_task = asyncio.create_task(stop_event.wait())
+                    wait_set.add(stop_task)
+
+                done, pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                    try:
+                        await p
+                    except asyncio.CancelledError:
+                        pass
+
+                if stop_task is not None and stop_task in done:
+                    break
+                if get_task not in done:
+                    continue
+
+                event = get_task.result()
+                etype = event.get("type")
+
+                if etype in ("new_game", "return_lobby"):
+                    await self._cancel_drive_task()
+                    if etype == "return_lobby":
+                        await self._run_event_safe(event)
+                    else:
+                        self._drive_task = asyncio.create_task(self._run_event_safe(event))
+                else:
+                    if self._drive_task is not None and not self._drive_task.done():
+                        self.log(f"[Referee] Ignoring '{etype}' while turn sequence is already running.")
+                        if etype == "human_move":
+                            # The HTTP layer already answered 200; tell the UI so it re-enables its controls.
+                            self.session.publish_error("Opponents are still acting; please wait for your turn.")
+                        continue
+                    self._drive_task = asyncio.create_task(self._run_event_safe(event))
+        finally:
+            await self._cancel_drive_task()
