@@ -13,7 +13,7 @@ class TestYearEndReviewEngine(unittest.TestCase):
         return engine.create_match({}, seed=seed)
 
     def test_exact_27_card_deck_composition(self):
-        total = sum(c["count"] for c in engine.CATALOG.values())
+        total = sum(c["count"] for c in engine.load_card_catalog().values())
         self.assertEqual(total, 27)
         state = self.make_state()
         # 27 total: 1 Stowaway Eggs set aside + 1 facedown set-aside + 4 dealt + 21 in deck
@@ -299,6 +299,95 @@ class TestYearEndReviewEngine(unittest.TestCase):
         self.assertTrue(res2["eliminated_on_sanity_check"])
         self.assertEqual(res2["sanity_check"]["flipped"], ["deep_one", "the_boxer", "the_fed"])
         self.assertEqual(len(state2["deck"]), before_deck2)
+
+    def test_empty_hand_player_excluded_from_targets_and_tillinghast(self):
+        state = engine.create_match({}, seed=10)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["discards"] = ["cultists"]
+        state["players"][0]["hand"] = ["randall_tillinghast", "investigators"]
+        state["players"][1]["hand"] = []  # active but empty hand (e.g., post-Stowaway empty deck)
+        state["players"][2]["active"] = False
+        state["players"][3]["active"] = False
+
+        # Empty-handed cpu-1 must not be offered as a valid target for Investigators
+        legal = engine.compute_legal_moves(state, "human")
+        inv_moves = [m for m in legal if m["card_id"] == "investigators"]
+        self.assertEqual(inv_moves[0]["valid_targets"], [])
+
+        # Insane Tillinghast skips empty-handed cpu-1 instead of crashing on hand[0]
+        res = engine.apply_move(state, "human", {"card_id": "randall_tillinghast", "mode": "insane"})
+        self.assertTrue(res["ok"])
+        self.assertNotEqual(state["phase"], "awaiting_tillinghast_redistribute")
+
+    def test_invalid_guess_values_rejected_without_raising(self):
+        import copy
+
+        state = engine.create_match({}, seed=15)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["investigators", "the_fed"]
+        state["players"][1]["hand"] = ["the_boxer"]
+        snapshot = copy.deepcopy(state)
+
+        for bad_guess in ("abc", None, True, False, 1, 99, 5.7, 2.5):
+            res = engine.apply_move(
+                state,
+                "human",
+                {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": bad_guess},
+            )
+            self.assertFalse(res["ok"], f"Expected guess={bad_guess!r} to be rejected")
+            self.assertEqual(state["players"][0]["hand"], snapshot["players"][0]["hand"])
+            self.assertEqual(state["phase"], snapshot["phase"])
+
+    def test_reproducible_seeding_across_multiple_rounds(self):
+        s1 = engine.create_match({}, seed=2025)
+        s2 = engine.create_match({}, seed=2025)
+        for _ in range(3):
+            self.assertEqual(s1["deck"], s2["deck"])
+            self.assertEqual(s1["set_aside_card"], s2["set_aside_card"])
+            engine.start_new_round(s1)
+            engine.start_new_round(s2)
+
+    def test_integral_float_guess_is_still_accepted(self):
+        state = engine.create_match({}, seed=15)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["investigators", "the_fed"]
+        state["players"][1]["hand"] = ["the_boxer"]
+        res = engine.apply_move(
+            state,
+            "human",
+            {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": 3.0},
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(state["players"][1]["active"])
+
+    def test_stowaway_note_only_records_eggs_when_actually_given(self):
+        # Eggs available: the note reveals the eggs in the target's hand.
+        state = self.make_state()
+        p0, p1 = state["players"][0], state["players"][1]
+        p0["discards"] = ["cultists"]
+        p0["hand"] = ["stowaway", "investigators"]
+        p1["hand"] = ["the_sailor"]
+        state["phase"] = "awaiting_move"
+        self.assertTrue(engine.apply_move(state, "human", {"card_id": "stowaway", "mode": "insane", "target": "cpu-1"})["ok"])
+        refs = p0["private_notes"][-1]["cards"]
+        self.assertIn(("stowaway_eggs", "cpu-1"), [(r["id"], r.get("player_id")) for r in refs])
+
+        # Eggs already used: the target redraws a hidden card, so no eggs ref may be recorded.
+        state = self.make_state()
+        p0, p1 = state["players"][0], state["players"][1]
+        p0["discards"] = ["cultists"]
+        p0["hand"] = ["stowaway", "investigators"]
+        p1["hand"] = ["the_sailor"]
+        state["stowaway_eggs_available"] = False
+        state["phase"] = "awaiting_move"
+        self.assertTrue(engine.apply_move(state, "human", {"card_id": "stowaway", "mode": "insane", "target": "cpu-1"})["ok"])
+        self.assertNotIn("stowaway_eggs", p1["hand"])
+        refs = p0["private_notes"][-1]["cards"]
+        self.assertEqual([r["id"] for r in refs], ["the_sailor"])
+        self.assertNotIn("cpu-1", [r.get("player_id") for r in refs])
 
 
 if __name__ == "__main__":

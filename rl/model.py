@@ -88,7 +88,7 @@ class PolicyValueMLP(nn.Module):
 
     @classmethod
     def load(cls, path: Path | str, device: torch.device | str = "cpu") -> "PolicyValueMLP":
-        ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+        ckpt = torch.load(Path(path), map_location=device, weights_only=True)
         model = cls(
             obs_dim=int(ckpt["obs_dim"]),
             num_actions=int(ckpt["num_actions"]),

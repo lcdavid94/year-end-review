@@ -97,6 +97,37 @@ class TestRLEncodingAndEnv(unittest.TestCase):
         # Should keep the_dilettante (8) and give stowaway_eggs away!
         self.assertEqual(state["players"][0]["hand"], ["the_dilettante"])
 
+    def test_private_notes_match_by_player_id_even_with_prefix_names(self) -> None:
+        from rl.encoding import CARD_TO_IDX, NUM_CARDS
+
+        cpus = [
+            {"id": "cpu-1", "name": "CPU 1", "model": "nn_easy"},
+            {"id": "cpu-2", "name": "CPU 10", "model": "nn_easy"},
+            {"id": "cpu-3", "name": "CPU 100", "model": "nn_easy"},
+        ]
+        state = engine.create_match({"human_name": "You", "cpus": cpus}, seed=17)
+        state["current_player_idx"] = 0
+        state["phase"] = "awaiting_move"
+        state["players"][0]["hand"] = ["the_fed", "the_boxer"]
+        state["players"][1]["hand"] = ["the_urchin"]
+        state["players"][2]["hand"] = ["cthulhu"]
+        state["players"][3]["hand"] = ["the_sailor"]
+
+        # Peek at cpu-2 ("CPU 10") holding cthulhu — must NOT bleed into cpu-1 ("CPU 1")!
+        res = engine.apply_move(state, "human", {"card_id": "the_fed", "mode": "sane", "target": "cpu-2"})
+        self.assertTrue(res["ok"])
+        notes = state["players"][0]["private_notes"]
+        self.assertEqual(notes[-1]["cards"][0]["player_id"], "cpu-2")
+
+        obs = encode_observation(state, "human")
+        priv_block = obs[-3 * NUM_CARDS :]
+        opp1_vec = priv_block[0:NUM_CARDS]
+        opp2_vec = priv_block[NUM_CARDS : 2 * NUM_CARDS]
+        opp3_vec = priv_block[2 * NUM_CARDS : 3 * NUM_CARDS]
+        self.assertEqual(sum(opp1_vec), 0.0)
+        self.assertEqual(opp2_vec[CARD_TO_IDX["cthulhu"]], 1.0)
+        self.assertEqual(sum(opp3_vec), 0.0)
+
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
 class TestPyTorchMLPAndPPO(unittest.TestCase):
@@ -176,6 +207,18 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
             )
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["awaiting"], "human")
+
+    def test_saved_checkpoints_load_with_weights_only_true(self) -> None:
+        from rl.model import PolicyValueMLP
+        from rl.nn_agent import MODELS_DIR
+
+        for name in ("ppo_easy.pt", "ppo_medium.pt", "ppo_hard.pt"):
+            ckpt = MODELS_DIR / name
+            if not ckpt.exists():
+                self.skipTest(f"{ckpt} not present")
+            model = PolicyValueMLP.load(ckpt, device="cpu")
+            self.assertEqual(model.obs_dim, OBS_DIM)
+            self.assertEqual(model.num_actions, NUM_ACTIONS)
 
 
 if __name__ == "__main__":

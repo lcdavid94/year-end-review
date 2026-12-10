@@ -117,6 +117,7 @@
     "stowaway_draw_msg": "{target} 重抽了一张牌。",
     "stowaway_insane_log": "{name} 对 {target} 打出 抢功劳的同事 (5){mode_tag} —— 抢走对方手牌！{egg_msg} {name} 立即从手中 2 张牌打出 1 张！",
     "stowaway_insane_note": "通过抢功劳的同事拿走了 {target} 的手牌：{stolen}，并将“锅”（0 点 — 疯狂 / 内卷卡）甩给对方。",
+    "stowaway_insane_note_no_eggs": "通过抢功劳的同事拿走了 {target} 的手牌：{stolen}；“锅”已经甩过了，对方重抽了一张牌。",
     "stowaway_human_banner": "抢功劳的同事（疯狂）：立即从手中 2 张牌打出 1 张！",
     "stowaway_cpu_banner": "{name} 正在打出抢功劳的同事后续手牌...",
     "card5_discard_log": "{name} 对 {target} 打出 {card} (5) 改需求 —— {target} 弃掉了 {d_card} ({d_val})。",

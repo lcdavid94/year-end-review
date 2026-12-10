@@ -22,7 +22,6 @@ from typing import Any
 import themes
 
 ROOT_DIR = Path(__file__).resolve().parent
-CARDS_PATH = ROOT_DIR / "cards.json"
 STATE_DIR = ROOT_DIR / "state"
 GAME_STATE_PATH = STATE_DIR / "game_state.json"
 HUMAN_VIEW_PATH = STATE_DIR / "human_view.json"
@@ -35,9 +34,6 @@ DEFAULT_CPUS = themes.load_theme(themes.DEFAULT_THEME)["meta"]["default_cpus"]
 
 def load_card_catalog(theme_id: str | None = None) -> dict[str, dict[str, Any]]:
     return themes.get_catalog(theme_id)
-
-
-CATALOG = load_card_catalog(themes.DEFAULT_THEME)
 
 
 def state_theme(state: dict[str, Any] | None) -> str:
@@ -84,16 +80,16 @@ def card_info(card_id: str, theme_id: str | None = None) -> dict[str, Any]:
     return themes.get_catalog(theme_id)[card_id]
 
 
-def insane_discard_count(player: dict[str, Any]) -> int:
-    return sum(1 for cid in player["discards"] if card_info(cid)["is_insane"])
+def insane_discard_count(player: dict[str, Any], theme_id: str | None = None) -> int:
+    return sum(1 for cid in player["discards"] if card_info(cid, theme_id)["is_insane"])
 
 
-def is_player_insane(player: dict[str, Any]) -> bool:
-    return insane_discard_count(player) >= 1
+def is_player_insane(player: dict[str, Any], theme_id: str | None = None) -> bool:
+    return insane_discard_count(player, theme_id) >= 1
 
 
-def discard_value_sum(player: dict[str, Any]) -> int:
-    return sum(card_info(cid)["value"] for cid in player["discards"])
+def discard_value_sum(player: dict[str, Any], theme_id: str | None = None) -> int:
+    return sum(card_info(cid, theme_id)["value"] for cid in player["discards"])
 
 
 def active_players(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -125,7 +121,12 @@ def fmt_card_label(cid: str, theme_id: str | None = None) -> str:
     return f"{c['name']} ({c['value']} — {tag})"
 
 
-def note_card_ref(cid: str, label: str | None = None, theme_id: str | None = None) -> dict[str, Any]:
+def note_card_ref(
+    cid: str,
+    label: str | None = None,
+    theme_id: str | None = None,
+    player_id: str | None = None,
+) -> dict[str, Any]:
     c = card_info(cid, theme_id)
     ref: dict[str, Any] = {
         "id": c["id"],
@@ -136,6 +137,8 @@ def note_card_ref(cid: str, label: str | None = None, theme_id: str | None = Non
     }
     if label:
         ref["label"] = label
+    if player_id:
+        ref["player_id"] = player_id
     return ref
 
 
@@ -151,10 +154,11 @@ def add_private_note(
     player["private_notes"].append(entry)
 
 
-def build_deck(rng: random.Random) -> tuple[list[str], str]:
-    """Build and shuffle the 27-card 2025 deck (minus set-aside Stowaway Eggs); returns (deck, set_aside_card_id)."""
+def build_deck(rng: random.Random, theme_id: str | None = None) -> tuple[list[str], str]:
+    """Build and shuffle the 27-card deck (minus set-aside Stowaway Eggs); returns (deck, set_aside_card_id)."""
+    catalog = themes.get_catalog(theme_id)
     cards: list[str] = []
-    for cid, info in CATALOG.items():
+    for cid, info in catalog.items():
         if info.get("set_aside_special"):
             continue
         cards.extend([cid] * info["count"])
@@ -257,10 +261,15 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
 
 def start_new_round(state: dict[str, Any], seed: int | None = None) -> None:
     tid = state_theme(state)
-    rng = random.Random(seed) if seed is not None else random.Random()
     state["round"] += 1
+    if seed is not None:
+        rng = random.Random(seed)
+    elif state.get("seed") is not None:
+        rng = random.Random(int(state["seed"]) * 1009 + state["round"])
+    else:
+        rng = random.Random()
     state["turn_number"] = 0
-    deck, set_aside = build_deck(rng)
+    deck, set_aside = build_deck(rng, tid)
     state["deck"] = deck
     state["set_aside_card"] = set_aside
     state["stowaway_eggs_available"] = True
@@ -618,21 +627,23 @@ def apply_rlyeh_decision(state: dict[str, Any], player_id: str, end_round: bool)
 def get_valid_targets(state: dict[str, Any], actor_id: str, target_rule: str) -> list[str]:
     if target_rule == "none":
         return []
+    tid = state_theme(state)
     others = [
         p
         for p in state["players"]
-        if p["active"] and p["id"] != actor_id and not p["protected"]
+        if p["active"] and p["id"] != actor_id and not p["protected"] and p["hand"]
     ]
     if target_rule == "other_unprotected":
         return [p["id"] for p in others]
     if target_rule == "other_unprotected_sane":
-        return [p["id"] for p in others if not is_player_insane(p)]
+        return [p["id"] for p in others if not is_player_insane(p, tid)]
     if target_rule == "any_unprotected_or_self":
         return [p["id"] for p in others] + [actor_id]
     return []
 
 
 def compute_legal_moves(state: dict[str, Any], player_id: str) -> list[dict[str, Any]]:
+    tid = state_theme(state)
     player = get_player(state, player_id)
     phase = state["phase"]
     if state["players"][state["current_player_idx"]]["id"] != player_id:
@@ -658,7 +669,7 @@ def compute_legal_moves(state: dict[str, Any], player_id: str) -> list[dict[str,
         return []
 
     hand = player["hand"]
-    already_insane = is_player_insane(player)
+    already_insane = is_player_insane(player, tid)
 
     # Forced 7 rule (The Entertainer / Shoggoth):
     # If holding a 7 AND another card with value 5 or higher (5, 6, 7, or 8), you MUST play a 7.
@@ -666,13 +677,12 @@ def compute_legal_moves(state: dict[str, Any], player_id: str) -> list[dict[str,
     sevens_in_hand = [c for c in hand if c in ("the_entertainer", "shoggoth")]
     forced_cards: set[str] | None = None
     if len(hand) == 2 and sevens_in_hand:
-        other_vals = [card_info(c)["value"] for i, c in enumerate(hand)]
         if len(sevens_in_hand) == 2:
             forced_cards = {"the_entertainer", "shoggoth"}
         else:
             seven_card = sevens_in_hand[0]
             other_card = hand[1] if hand[0] == seven_card else hand[0]
-            if card_info(other_card)["value"] >= 5:
+            if card_info(other_card, tid)["value"] >= 5:
                 forced_cards = {seven_card}
 
     moves: list[dict[str, Any]] = []
@@ -680,7 +690,7 @@ def compute_legal_moves(state: dict[str, Any], player_id: str) -> list[dict[str,
     for cid in seen_cards:
         if forced_cards is not None and cid not in forced_cards:
             continue
-        info = card_info(cid)
+        info = card_info(cid, tid)
         modes = ["sane"]
         if already_insane and info.get("insane_text"):
             modes.append("insane")
@@ -767,15 +777,15 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
             cid = assignments[target_pid]
             tp = get_player(state, target_pid)
             tp["hand"] = [cid]
-            given_refs.append(note_card_ref(cid, themes.t(tid, "note_label_given_to", name=tp["name"]), tid))
+            given_refs.append(note_card_ref(cid, themes.t(tid, "note_label_given_to", name=tp["name"]), tid, player_id=tp["id"]))
             given_strs.append(f"{tp['name']}: {fmt_card_label(cid, tid)}")
             add_private_note(
                 tp,
                 state["round"],
                 themes.t(tid, "tillinghast_target_note", name=player["name"], card=fmt_card_label(cid, tid)),
-                cards=[note_card_ref(cid, themes.t(tid, "note_label_received"), tid)],
+                cards=[note_card_ref(cid, themes.t(tid, "note_label_received"), tid, player_id=tp["id"])],
             )
-        given_refs.append(note_card_ref(remaining[0], themes.t(tid, "note_label_kept"), tid))
+        given_refs.append(note_card_ref(remaining[0], themes.t(tid, "note_label_kept"), tid, player_id=player["id"]))
         add_private_note(
             player,
             state["round"],
@@ -818,12 +828,25 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
         target_id = None
 
     if rule_entry["guess_options"]:
-        if guess is None or int(guess) not in rule_entry["guess_options"]:
+        # Reject bools and non-integral numbers (e.g. 5.7) instead of silently truncating them.
+        if guess is None or isinstance(guess, bool) or (isinstance(guess, float) and not guess.is_integer()):
             return {
                 "ok": False,
                 "error": f"Invalid guess '{guess}'. Must be one of {rule_entry['guess_options']}.",
             }
-        guess = int(guess)
+        try:
+            guess_int = int(guess)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error": f"Invalid guess '{guess}'. Must be one of {rule_entry['guess_options']}.",
+            }
+        if guess_int not in rule_entry["guess_options"]:
+            return {
+                "ok": False,
+                "error": f"Invalid guess '{guess}'. Must be one of {rule_entry['guess_options']}.",
+            }
+        guess = guess_int
     else:
         guess = None
 
@@ -962,7 +985,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 player,
                 state["round"],
                 themes.t(tid, "card2_peek_note", target=target["name"], card=fmt_card_label(t_card["id"], tid)),
-                cards=[note_card_ref(t_card["id"], target["name"], tid)],
+                cards=[note_card_ref(t_card["id"], target["name"], tid, player_id=target["id"])],
             )
             if card_id == "nightgaunt" and mode == "insane":
                 if not state["deck"]:
@@ -1015,13 +1038,19 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 player,
                 state["round"],
                 themes.t(tid, "compare_note_actor", other=target["name"], mine=fmt_card_label(p_card["id"], tid), theirs=fmt_card_label(t_card["id"], tid)),
-                cards=[note_card_ref(t_card["id"], target["name"], tid), note_card_ref(p_card["id"], themes.t(tid, "note_label_yours"), tid)],
+                cards=[
+                    note_card_ref(t_card["id"], target["name"], tid, player_id=target["id"]),
+                    note_card_ref(p_card["id"], themes.t(tid, "note_label_yours"), tid, player_id=player["id"]),
+                ],
             )
             add_private_note(
                 target,
                 state["round"],
                 themes.t(tid, "compare_note_target", other=player["name"], mine=fmt_card_label(t_card["id"], tid), theirs=fmt_card_label(p_card["id"], tid)),
-                cards=[note_card_ref(p_card["id"], player["name"], tid), note_card_ref(t_card["id"], themes.t(tid, "note_label_yours"), tid)],
+                cards=[
+                    note_card_ref(p_card["id"], player["name"], tid, player_id=player["id"]),
+                    note_card_ref(t_card["id"], themes.t(tid, "note_label_yours"), tid, player_id=target["id"]),
+                ],
             )
             if p_card["value"] > t_card["value"]:
                 add_log(state, themes.t(tid, "compare_target_lower_log", name=player["name"], target=target["name"], card=info["name"]), kind="action", actor=player["id"])
@@ -1063,7 +1092,8 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
         elif card_id == "stowaway" and mode == "insane":
             stolen_id = target["hand"].pop()
             player["hand"].append(stolen_id)
-            if state["stowaway_eggs_available"]:
+            gave_eggs = bool(state["stowaway_eggs_available"])
+            if gave_eggs:
                 state["stowaway_eggs_available"] = False
                 target["hand"].append("stowaway_eggs")
                 egg_msg = themes.t(tid, "stowaway_egg_msg", target=target["name"])
@@ -1078,14 +1108,23 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 kind="action",
                 actor=player["id"],
             )
+            # Only record the eggs as known when they were actually handed over; otherwise the
+            # target's replacement card is hidden from the actor.
+            stowaway_refs = [
+                note_card_ref(stolen_id, themes.t(tid, "note_label_stolen_from", name=target["name"]), tid, player_id=player["id"]),
+            ]
+            if gave_eggs:
+                stowaway_refs.append(note_card_ref("stowaway_eggs", target["name"], tid, player_id=target["id"]))
             add_private_note(
                 player,
                 state["round"],
-                themes.t(tid, "stowaway_insane_note", target=target["name"], stolen=fmt_card_label(stolen_id, tid)),
-                cards=[
-                    note_card_ref(stolen_id, themes.t(tid, "note_label_stolen_from", name=target["name"]), tid),
-                    note_card_ref("stowaway_eggs", target["name"], tid),
-                ],
+                themes.t(
+                    tid,
+                    "stowaway_insane_note" if gave_eggs else "stowaway_insane_note_no_eggs",
+                    target=target["name"],
+                    stolen=fmt_card_label(stolen_id, tid),
+                ),
+                cards=stowaway_refs,
             )
             state["phase"] = "awaiting_move"
             state["status_banner"] = (
@@ -1127,7 +1166,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
     # --- 6: HR / 空降 VP ---
     elif card_id in ("the_sailor", "randall_tillinghast"):
         if card_id == "randall_tillinghast" and mode == "insane":
-            others = [p for p in state["players"] if p["active"] and p["id"] != player["id"]]
+            others = [p for p in state["players"] if p["active"] and p["id"] != player["id"] and p["hand"]]
             if not others:
                 add_log(
                     state,
@@ -1139,13 +1178,13 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 pool = [player["hand"][0]]
                 targets_meta = []
                 notes = []
-                card_refs = [note_card_ref(player["hand"][0], themes.t(tid, "note_label_your_card"), tid)]
+                card_refs = [note_card_ref(player["hand"][0], themes.t(tid, "note_label_your_card"), tid, player_id=player["id"])]
                 for o in others:
                     oc_id = o["hand"][0]
                     pool.append(oc_id)
                     targets_meta.append({"player_id": o["id"], "name": o["name"], "original_card": card_info(oc_id, tid)})
                     notes.append(f"{o['name']}: {fmt_card_label(oc_id, tid)}")
-                    card_refs.append(note_card_ref(oc_id, o["name"], tid))
+                    card_refs.append(note_card_ref(oc_id, o["name"], tid, player_id=o["id"]))
                 state["pending_tillinghast"] = {
                     "targets": targets_meta,
                     "pool": pool,
@@ -1194,15 +1233,15 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                         received=fmt_card_label(received_id, tid),
                     ),
                     cards=[
-                        note_card_ref(given_id, themes.t(tid, "note_label_given_to", name=target["name"]), tid),
-                        note_card_ref(received_id, themes.t(tid, "note_label_received"), tid),
+                        note_card_ref(given_id, themes.t(tid, "note_label_given_to", name=target["name"]), tid, player_id=target["id"]),
+                        note_card_ref(received_id, themes.t(tid, "note_label_received"), tid, player_id=player["id"]),
                     ],
                 )
                 add_private_note(
                     target,
                     state["round"],
                     themes.t(tid, "card6_trade_target_note", name=player["name"], given=fmt_card_label(given_id, tid)),
-                    cards=[note_card_ref(given_id, themes.t(tid, "note_label_received"), tid)],
+                    cards=[note_card_ref(given_id, themes.t(tid, "note_label_received"), tid, player_id=target["id"])],
                 )
 
     # --- 7: 摸鱼搭子 / 通宵赶出的 PPT ---
@@ -1416,7 +1455,7 @@ def build_compact_cpu_view(state: dict[str, Any], viewer_id: str) -> dict[str, A
         "round": state["round"],
         "phase": state["phase"],
         "deck_left": len(state["deck"]),
-        "top_card": f"{card_info(state['deck'][-1])['value']}:{state['deck'][-1]}"
+        "top_card": f"{card_info(state['deck'][-1], tid)['value']}:{state['deck'][-1]}"
         if (state["deck_face_up"] and state["deck"])
         else None,
         "eggs_avail": state["stowaway_eggs_available"],
@@ -1435,7 +1474,7 @@ def build_compact_cpu_view(state: dict[str, Any], viewer_id: str) -> dict[str, A
         pt = state["pending_tillinghast"]
         compact["tillinghast"] = {
             "targets": [{"id": t["player_id"], "name": t["name"], "had": f"{t['original_card']['value']}:{t['original_card']['id']}"} for t in pt["targets"]],
-            "pool": [f"{card_info(c)['value']}:{c}" for c in pt["pool"]],
+            "pool": [f"{card_info(c, tid)['value']}:{c}" for c in pt["pool"]],
         }
     return compact
 

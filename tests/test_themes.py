@@ -44,6 +44,11 @@ class TestThemeAndCatalog(unittest.TestCase):
         self.assertNotIn("OLD_ROUND_EVENT", view2["recent_log"])
         self.assertIn("MISSED_GUESS_4", view2["recent_log"])
 
+    def test_normalize_theme_rejects_path_traversal(self) -> None:
+        self.assertEqual(themes.normalize_theme("../state/game_state"), "zh")
+        self.assertEqual(themes.normalize_theme("nonexistent"), "zh")
+        self.assertEqual(themes.normalize_theme("zh"), "zh")
+
 
 if __name__ == "__main__":
     unittest.main()

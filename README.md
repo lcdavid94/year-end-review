@@ -44,5 +44,5 @@ python -m unittest discover -s tests -v
 ## Retraining the Local AI (Optional)
 
 ```bash
-python rl/train_ppo.py --iters 100 --steps 4096
+python rl/train_ppo.py --iterations 100 --steps-per-iter 4096
 ```

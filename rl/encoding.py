@@ -214,23 +214,19 @@ def encode_observation(state: dict[str, Any], player_id: str) -> list[float]:
 
     # 8. Private peek/trade memory for relative opponents 1..3 (3 * 19 = 57)
     # Extracted strictly from viewer's own private_notes (no cheating!)
-    known_by_name: dict[str, str] = {}
+    known_by_id: dict[str, str] = {}
     for note in viewer.get("private_notes", []):
         for ref in note.get("cards") or []:
-            lbl = ref.get("label") or ""
+            pid = ref.get("player_id")
             cid = ref.get("id")
-            if cid in CARD_TO_IDX:
-                # Match opponent name inside label (exact name or "抢自 <name>" / "换给 <name>")
-                for rel in range(1, min(4, n_players)):
-                    opp = players[(my_idx + rel) % n_players]
-                    if opp["name"] and opp["name"] in lbl:
-                        known_by_name[opp["id"]] = cid
+            if pid and pid != player_id and cid in CARD_TO_IDX:
+                known_by_id[pid] = cid
 
     for rel in range(1, 4):
         opp_known = [0.0] * NUM_CARDS
         if rel < n_players:
             opp = players[(my_idx + rel) % n_players]
-            k_cid = known_by_name.get(opp["id"])
+            k_cid = known_by_id.get(opp["id"])
             if k_cid and opp["active"] and k_cid not in opp["discards"]:
                 opp_known[CARD_TO_IDX[k_cid]] = 1.0
         obs.extend(opp_known)

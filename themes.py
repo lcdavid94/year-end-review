@@ -22,22 +22,28 @@ DEFAULT_THEME = "zh"
 
 _THEME_CACHE: dict[str, dict[str, Any]] = {}
 _CATALOG_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_THEME_IDS_CACHE: tuple[str, ...] | None = None
+
+
+def _theme_ids() -> tuple[str, ...]:
+    # Themes ship with the app and don't change at runtime; scanning the directory on every
+    # normalize_theme() call (thousands per match) dominated runtime, so scan once.
+    global _THEME_IDS_CACHE
+    if _THEME_IDS_CACHE is None:
+        ids = sorted(p.stem for p in THEMES_DIR.glob("*.json")) if THEMES_DIR.exists() else []
+        if DEFAULT_THEME in ids:
+            ids.remove(DEFAULT_THEME)
+            ids.insert(0, DEFAULT_THEME)
+        _THEME_IDS_CACHE = tuple(ids or [DEFAULT_THEME])
+    return _THEME_IDS_CACHE
 
 
 def available_theme_ids() -> list[str]:
-    if not THEMES_DIR.exists():
-        return [DEFAULT_THEME]
-    ids = sorted(p.stem for p in THEMES_DIR.glob("*.json"))
-    if DEFAULT_THEME in ids:
-        ids.remove(DEFAULT_THEME)
-        ids.insert(0, DEFAULT_THEME)
-    return ids or [DEFAULT_THEME]
+    return list(_theme_ids())
 
 
 def normalize_theme(theme_id: str | None) -> str:
-    if theme_id and (THEMES_DIR / f"{theme_id}.json").exists():
-        return theme_id
-    return DEFAULT_THEME
+    return theme_id if theme_id in _theme_ids() else DEFAULT_THEME
 
 
 def load_theme(theme_id: str | None = None) -> dict[str, Any]:
