@@ -459,10 +459,18 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         session.publish(state, {"interactive": True}, commit=True)
         ver_before = session.get_view()["state_version"]
 
-        # 0. GET /api/state returns current view with monotonic version
+        # 0. GET /api/config returns static themes + catalog; GET /api/state omits them
+        code_cfg, cfg = _invoke_handler(session, "GET", "/api/config")
+        self.assertEqual(code_cfg, 200)
+        self.assertEqual(cfg["default_theme"], "zh")
+        self.assertIn("zh", cfg["themes"])
+        self.assertIn("catalog", cfg["themes"]["zh"])
+
         code, view = _invoke_handler(session, "GET", "/api/state")
         self.assertEqual(code, 200)
         self.assertEqual(view["state_version"], ver_before)
+        self.assertNotIn("themes", view)
+        self.assertNotIn("catalog", view)
 
         # 1. Illegal card -> 400, state_version unchanged
         code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "nonexistent", "mode": "sane"})

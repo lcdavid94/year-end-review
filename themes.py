@@ -4,10 +4,9 @@ Theme & localization loader for 《年终述职》 (Year-End Review 27-card work
 
 Loads themes/zh.json as the single source of truth for:
 - meta: title, subtitle, lobby backstory, default human name, default CPUs, pixel-icon flag
-- cards: all 27 card definitions (canonical card_ids + Chinese names/texts/flavors)
-- referee: setting intro, banter instruction, and fallback banter lines (referee prompts stay in English)
-- engine: format templates for status banners, public log, private notes, round/match results
-- ui: frontend labels, buttons, badges, tooltips, speech bubbles, and modals
+- cards: all 27 card definitions (canonical card_ids + Chinese names/texts)
+- engine: format templates for status banners, public log, private notes, round/match results, and beat text
+- ui: frontend labels, buttons, badges, tooltips, and modals
 """
 
 from __future__ import annotations

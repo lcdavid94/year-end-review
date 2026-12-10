@@ -132,7 +132,7 @@ class YearEndReviewEnv:
 
     def reset(self, *, seed: int | None = None) -> dict[str, Any]:
         s = seed if seed is not None else self.rng.randint(0, 10**9)
-        self.state = engine.create_match({"theme": "zh", "enable_banter": False}, seed=s)
+        self.state = engine.create_match({"theme": "zh"}, seed=s)
         self._advance_auto()
         return self.state
 

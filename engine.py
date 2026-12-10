@@ -2,29 +2,19 @@
 """
 Deterministic Game Engine for 《年终述职》 (Year-End Review 27-card workplace game).
 
-Owns hidden state in state/game_state.json and writes strict human-safe projections
-to state/human_view.json so CPU hands are never exposed to the browser UI.
+Pure in-memory rules: every transition mutates a plain state dict and returns structured
+`events`. `build_player_view` produces the strict human-safe projection (CPU hands never
+leave the engine); GameSession / presentation.py decide what is published and when.
 """
 
 from __future__ import annotations
 
-import argparse
-import base64
 from collections import Counter
-import json
-import os
 import random
-import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import themes
-
-ROOT_DIR = Path(__file__).resolve().parent
-STATE_DIR = ROOT_DIR / "state"
-GAME_STATE_PATH = STATE_DIR / "game_state.json"
-HUMAN_VIEW_PATH = STATE_DIR / "human_view.json"
 
 # Note: Stowaway Eggs only eliminates if PLAYED, NOT if discarded!
 ELIMINATION_ON_DISCARD_IDS = {"the_dilettante", "cthulhu"}
@@ -40,40 +30,6 @@ def state_theme(state: dict[str, Any] | None) -> str:
     if not state:
         return themes.DEFAULT_THEME
     return themes.normalize_theme(state.get("theme"))
-
-
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    for attempt in range(25):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 24:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            time.sleep(0.015)
-
-
-def read_game_state(state_path: Path = GAME_STATE_PATH) -> dict[str, Any]:
-    with state_path.open("r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-def save_game_state(
-    state: dict[str, Any],
-    state_path: Path = GAME_STATE_PATH,
-    human_view_path: Path = HUMAN_VIEW_PATH,
-) -> None:
-    state["updated_at"] = time.time()
-    write_json_atomic(state_path, state)
-    write_json_atomic(human_view_path, build_player_view(state, "human"))
 
 
 def card_info(card_id: str, theme_id: str | None = None) -> dict[str, Any]:
@@ -167,28 +123,6 @@ def build_deck(rng: random.Random, theme_id: str | None = None) -> tuple[list[st
     return cards, set_aside
 
 
-def init_lobby_view(
-    human_view_path: Path = HUMAN_VIEW_PATH,
-    theme_id: str | None = None,
-) -> dict[str, Any]:
-    tid = themes.normalize_theme(theme_id)
-    theme_data = themes.load_theme(tid)
-    view = {
-        "phase": "lobby",
-        "theme": tid,
-        "themes": themes.get_all_themes_payload(),
-        "status_banner": themes.t(tid, "lobby_banner"),
-        "round": 0,
-        "catalog": themes.get_catalog(tid),
-        "default_cpus": theme_data["meta"]["default_cpus"],
-        "players": [],
-        "public_log": [],
-        "updated_at": time.time(),
-    }
-    write_json_atomic(human_view_path, view)
-    return view
-
-
 def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, Any]:
     tid = themes.normalize_theme(config.get("theme"))
     theme_meta = themes.load_theme(tid)["meta"]
@@ -253,7 +187,6 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
         "match_winner": None,
         "turn_number": 0,
         "seed": seed,
-        "updated_at": time.time(),
     }
     start_new_round(state, seed=seed)
     return state
@@ -1400,7 +1333,6 @@ def _finish_turn(state: dict[str, Any], *, events: list[dict[str, Any]] | None =
 def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
     """Build a strict, leak-proof view for viewer_id."""
     tid = state_theme(state)
-    theme_data = themes.load_theme(tid)
     reveal_all = state["phase"] in ("round_over", "match_over")
     players_view = []
     viewer_obj = None
@@ -1439,7 +1371,6 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
     view: dict[str, Any] = {
         "match_id": state["match_id"],
         "theme": tid,
-        "themes": themes.get_all_themes_payload(),
         "viewer_id": viewer_id,
         "sanity_check_stop_on_insane": state.get("sanity_check_stop_on_insane", True),
         "round": state["round"],
@@ -1465,102 +1396,8 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
         "round_result": state["round_result"],
         "match_winner": state["match_winner"],
         "presentation": state.get("presentation"),
-        "catalog": themes.get_catalog(tid),
-        "default_cpus": theme_data["meta"]["default_cpus"],
-        "updated_at": state["updated_at"],
     }
     return view
-
-
-def build_compact_cpu_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
-    """Ultra-compact (~150-250 token), strictly leak-proof view for CPU subagents."""
-    tid = state_theme(state)
-    viewer = get_player(state, viewer_id)
-    current = state["players"][state["current_player_idx"]]
-    is_my_turn = current["id"] == viewer_id and state["phase"] in (
-        "awaiting_move",
-        "awaiting_rlyeh_decision",
-        "awaiting_tillinghast_redistribute",
-    )
-
-    players_compact = []
-    for p in state["players"]:
-        discards_short = [f"{card_info(c, tid)['value']}:{c}" for c in p["discards"]]
-        flags = []
-        if not p["active"]:
-            flags.append("OUT")
-        if p["protected"]:
-            flags.append("PROT")
-        if p["elimination_immune"]:
-            flags.append("IMMUNE")
-        if is_player_insane(p):
-            flags.append(f"INSANE({insane_discard_count(p)})")
-        if state["rlyeh_owner"] == p["id"]:
-            flags.append("RLYEH")
-        players_compact.append(
-            {
-                "id": p["id"],
-                "name": p["name"],
-                "tok": f"S{p['sane_tokens']}/I{p['insane_tokens']}",
-                "flags": flags,
-                "discards": discards_short,
-            }
-        )
-
-    hand_compact = []
-    for cid in viewer["hand"]:
-        info = card_info(cid, tid)
-        entry: dict[str, Any] = {
-            "id": cid,
-            "val": info["value"],
-            "name": info["name"],
-            "insane_card": info["is_insane"],
-            "sane": info["sane_summary"],
-        }
-        if info.get("insane_summary") and is_player_insane(viewer):
-            entry["insane"] = info["insane_summary"]
-        hand_compact.append(entry)
-
-    # Pre-compute unseen card counts by value (strictly from public discards + viewer's own hand; zero leakage!)
-    unseen_counts: Counter[int] = Counter()
-    for cid, info in themes.get_catalog(tid).items():
-        if info.get("set_aside_special") and state["stowaway_eggs_available"]:
-            continue
-        unseen_counts[info["value"]] += info["count"]
-    for p in state["players"]:
-        for cid in p["discards"]:
-            unseen_counts[card_info(cid, tid)["value"]] -= 1
-    for cid in viewer["hand"]:
-        unseen_counts[card_info(cid, tid)["value"]] -= 1
-    unseen_by_val = {str(v): max(0, unseen_counts[v]) for v in range(9)}
-
-    compact: dict[str, Any] = {
-        "you": viewer_id,
-        "round": state["round"],
-        "phase": state["phase"],
-        "deck_left": len(state["deck"]),
-        "top_card": f"{card_info(state['deck'][-1], tid)['value']}:{state['deck'][-1]}"
-        if (state["deck_face_up"] and state["deck"])
-        else None,
-        "eggs_avail": state["stowaway_eggs_available"],
-        "unseen_by_val": unseen_by_val,
-        "players": players_compact,
-        "your_hand": hand_compact,
-        "notes": [n["text"] for n in viewer["private_notes"]],
-        "recent_log": [
-            e["text"]
-            for e in state["public_log"]
-            if e.get("round") == state["round"] and e.get("kind") != "banter"
-        ],
-        "legal_moves": compute_legal_moves(state, viewer_id) if is_my_turn else [],
-    }
-    if is_my_turn and state["phase"] == "awaiting_tillinghast_redistribute" and state["pending_tillinghast"]:
-        pt = state["pending_tillinghast"]
-        compact["tillinghast"] = {
-            "targets": [{"id": t["player_id"], "name": t["name"], "had": f"{t['original_card']['value']}:{t['original_card']['id']}"} for t in pt["targets"]],
-            "pool": [f"{card_info(c, tid)['value']}:{c}" for c in pt["pool"]],
-        }
-    return compact
 
 
 def advance_until_input(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1590,117 +1427,6 @@ def _build_step_response(state: dict[str, Any], extra: dict[str, Any] | None = N
             else "human"
         ),
     }
-    if resp["awaiting"] == "cpu":
-        resp["next_cpu_view"] = build_compact_cpu_view(state, cur["id"])
     if extra:
         resp.update(extra)
     return resp
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="《年终述职》 (Year-End Review) Engine CLI")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    sub.add_parser("init-lobby")
-
-    p_new = sub.add_parser("new-match")
-    p_new.add_argument("--config", default=None, help="JSON config string")
-    p_new.add_argument("--config-file", default=None, help="Path to JSON config file")
-    p_new.add_argument("--seed", type=int, default=None)
-
-    sub.add_parser("start-turn")
-
-    p_view = sub.add_parser("get-view")
-    p_view.add_argument("--player", required=True)
-    p_view.add_argument("--full", action="store_true")
-
-    p_step = sub.add_parser("step", help="Apply a move, advance turns, and return compact next CPU view in one call")
-    p_step.add_argument("--player", required=True)
-    p_step.add_argument("--move", default=None, help="JSON move string")
-    p_step.add_argument("--move-file", default=None, help="Path to JSON move file")
-    p_step.add_argument("--move-b64", default=None, help="Base64-encoded UTF-8 JSON move string")
-
-    sub.add_parser("next-round")
-
-    p_status = sub.add_parser("set-status")
-    p_status.add_argument("--text", required=True)
-
-    args = parser.parse_args()
-
-    if args.cmd == "init-lobby":
-        res = init_lobby_view()
-        print(json.dumps({"ok": True, "phase": res["phase"]}))
-        return
-
-    if args.cmd == "new-match":
-        if args.config_file:
-            cfg = json.loads(Path(args.config_file).read_text(encoding="utf-8"))
-        else:
-            cfg = json.loads(args.config or "{}")
-        state = create_match(cfg, seed=args.seed)
-        advance_until_input(state)
-        save_game_state(state)
-        print(
-            json.dumps(
-                _build_step_response(
-                    state,
-                    {
-                        "match_id": state["match_id"],
-                        "players": [
-                            {"id": p["id"], "name": p["name"], "model": p["model"]}
-                            for p in state["players"]
-                        ],
-                    },
-                ),
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
-        )
-        return
-
-    state = read_game_state()
-
-    if args.cmd == "start-turn":
-        res = start_turn(state)
-        save_game_state(state)
-        print(json.dumps(res, indent=2))
-    elif args.cmd == "get-view":
-        if args.full:
-            view = build_player_view(state, args.player)
-            out = {k: v for k, v in view.items() if k not in ("catalog", "default_cpus")}
-            print(json.dumps(out, indent=2))
-        else:
-            print(json.dumps(build_compact_cpu_view(state, args.player), separators=(",", ":"), ensure_ascii=False))
-    elif args.cmd == "step":
-        if args.move_b64:
-            move = json.loads(base64.b64decode(args.move_b64).decode("utf-8"))
-        elif args.move_file:
-            move = json.loads(Path(args.move_file).read_text(encoding="utf-8"))
-        elif args.move:
-            move = json.loads(args.move)
-        else:
-            print(json.dumps({"ok": False, "error": "Provide --move, --move-file, or --move-b64"}))
-            sys.exit(1)
-        res = apply_move(state, args.player, move)
-        if not res.get("ok"):
-            print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
-            return
-        advance_until_input(state)
-        save_game_state(state)
-        print(json.dumps(_build_step_response(state), separators=(",", ":"), ensure_ascii=False))
-    elif args.cmd == "next-round":
-        if state["phase"] != "round_over":
-            print(json.dumps({"ok": False, "error": f"Cannot start next round in phase '{state['phase']}'"}))
-            sys.exit(1)
-        start_new_round(state)
-        advance_until_input(state)
-        save_game_state(state)
-        print(json.dumps(_build_step_response(state), separators=(",", ":"), ensure_ascii=False))
-    elif args.cmd == "set-status":
-        state["status_banner"] = args.text
-        save_game_state(state)
-        print(json.dumps({"ok": True}))
-
-
-if __name__ == "__main__":
-    main()

@@ -245,7 +245,7 @@ class TestYearEndReviewEngine(unittest.TestCase):
         legal2 = engine.compute_legal_moves(state2, "human")
         self.assertEqual({m["card_id"] for m in legal2}, {"the_entertainer", "shoggoth"})
 
-    def test_compact_cpu_view_and_step_response(self):
+    def test_step_response_reports_awaiting_cpu(self):
         state = self.make_state()
         engine.advance_until_input(state)
         p0 = state["players"][0]
@@ -256,10 +256,6 @@ class TestYearEndReviewEngine(unittest.TestCase):
         step_resp = engine._build_step_response(state)
         self.assertEqual(step_resp["awaiting"], "cpu")
         self.assertEqual(step_resp["current_player_id"], "cpu-1")
-        view = step_resp["next_cpu_view"]
-        for p in view["players"]:
-            self.assertNotIn("hand", p)
-        self.assertLess(len(json.dumps(view, separators=(",", ":"), ensure_ascii=False)), 1600)
 
     def test_showdown_tie_shares_victory_regardless_of_discards(self) -> None:
         state = engine.create_match({}, seed=1)

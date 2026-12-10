@@ -50,9 +50,14 @@ class GameSession:
         with self.lock:
             self._live_state = state
 
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "default_theme": themes.DEFAULT_THEME,
+            "themes": themes.get_all_themes_payload(),
+        }
+
     def publish_lobby(self, theme_id: str | None = None) -> dict[str, Any]:
         tid = themes.normalize_theme(theme_id)
-        theme_data = themes.load_theme(tid)
         with self.lock:
             self.version += 1
             self.committed_state = None
@@ -61,10 +66,7 @@ class GameSession:
             view: dict[str, Any] = {
                 "phase": "lobby",
                 "theme": tid,
-                "themes": themes.get_all_themes_payload(),
                 "status_banner": themes.t(tid, "lobby_banner"),
-                "catalog": themes.get_catalog(tid),
-                "default_cpus": theme_data["meta"]["default_cpus"],
                 "session_id": self.session_id,
                 "state_version": self.version,
                 "last_error": None,

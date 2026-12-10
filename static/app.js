@@ -6,7 +6,7 @@ let forceLobby = false;
 let pendingSubmission = false;
 let submitSafetyTimer = null;
 
-// Theme / localization state (loaded from /api/state -> state.themes)
+// Theme / localization state (loaded once from /api/config)
 let themesMap = {};
 let selectedThemeId = "zh";
 let appliedThemeId = null;
@@ -33,6 +33,11 @@ function getActiveTheme() {
   return themesMap[tid] || themesMap.zh || themesMap.en || null;
 }
 
+function getActiveCatalog() {
+  const theme = getActiveTheme();
+  return (theme && theme.catalog) || {};
+}
+
 function ui(key, vars = null) {
   const theme = getActiveTheme();
   let text = (theme && theme.ui && theme.ui[key]) || key;
@@ -42,10 +47,6 @@ function ui(key, vars = null) {
     }
   }
   return text;
-}
-
-function isZhTheme() {
-  return getActiveThemeId() === "zh";
 }
 
 function escapeHtml(str) {
@@ -136,7 +137,6 @@ function renderLobby(state, forceResetDefaults = false) {
     { value: "nn_medium", label: ui("model_nn_medium") },
     { value: "nn_hard", label: ui("model_nn_hard") },
   ];
-  const isZh = isZhTheme();
 
   container.innerHTML = defaults
     .map((cpu, idx) => {
@@ -148,13 +148,13 @@ function renderLobby(state, forceResetDefaults = false) {
         .join("");
       return `
         <div class="cpu-config-box" data-cpu-index="${idx}">
-          <h4>${isZh ? `座位 ${idx + 2}` : `Seat ${idx + 2}`} (${escapeHtml(cpu.id)})</h4>
+          <h4>${escapeHtml(ui("seat_label", { n: idx + 2 }))} (${escapeHtml(cpu.id)})</h4>
           <div class="form-group">
-            <label>${isZh ? "花名" : "Name"}</label>
+            <label>${escapeHtml(ui("label_cpu_name"))}</label>
             <input type="text" class="cpu-name" value="${escapeHtml(cpu.name)}" placeholder="${escapeHtml(ui("cpu_name_placeholder"))}" maxlength="28" />
           </div>
           <div class="form-group">
-            <label>${isZh ? "AI 难度" : "AI Difficulty"}</label>
+            <label>${escapeHtml(ui("label_cpu_model"))}</label>
             <select class="cpu-model">${modelOpts}</select>
           </div>
         </div>
@@ -398,7 +398,7 @@ function renderOpponents(
 
     const ribbonText = turnRibbonOverride || ui("turn_ribbon");
     const turnRibbon = isSanityCheck
-      ? `<div class="turn-ribbon sanity-ribbon">${isZhTheme() ? "🧠 半夜看群" : "🧠 Sanity Check"}</div>`
+      ? `<div class="turn-ribbon sanity-ribbon">${escapeHtml(ui("sanity_ribbon"))}</div>`
       : isActiveTurn
       ? `<div class="turn-ribbon">${escapeHtml(ribbonText)}</div>`
       : "";
@@ -586,7 +586,6 @@ function renderTableCenter(state, prev, stepMeta) {
   if (showEndResult) {
     const rr = state.round_result;
     const isMatch = state.phase === "match_over";
-    const isZh = isZhTheme();
     const resultKey = `${state.match_id}:${state.round}:${state.phase}`;
 
     const showdownHtml = (rr.showdown || [])
@@ -599,15 +598,15 @@ function renderTableCenter(state, prev, stepMeta) {
         return `
           <div class="showdown-item ${isWin ? "winner" : ""}">
             <div><strong>${escapeHtml(s.name)}</strong> ${isWin ? "🏆" : ""}</div>
-            <div>${isZh ? "手牌：" : "Hand: "}<strong>${handStr}</strong></div>
+            <div>${escapeHtml(ui("showdown_hand_label"))}<strong>${handStr}</strong></div>
             <div class="muted">${escapeHtml(statusTxt)}</div>
           </div>
         `;
       })
       .join("");
 
-    const dismissLabel = isZh ? "查看牌桌" : "View Table";
-    const showResultLabel = isZh ? "查看结算" : "Show Result";
+    const dismissLabel = ui("btn_view_table");
+    const showResultLabel = ui("btn_show_result");
     const primaryLabel = isMatch ? ui("btn_play_again") : ui("btn_next_round");
 
     const triggerNextRound = async () => {
@@ -791,7 +790,8 @@ function renderTableCenter(state, prev, stepMeta) {
 
 function renderCardCounter(state) {
   const grid = document.getElementById("card-counter-grid");
-  if (!grid || !state || !state.catalog) return;
+  const catalog = getActiveCatalog();
+  if (!grid || !state || !Object.keys(catalog).length) return;
 
   const totals = {};
   const remaining = {};
@@ -802,7 +802,7 @@ function renderCardCounter(state) {
     namesByVal[v] = [];
   }
 
-  for (const c of Object.values(state.catalog)) {
+  for (const c of Object.values(catalog)) {
     const v = c.value;
     if (c.set_aside_special && state.stowaway_eggs_available) {
       namesByVal[v].push(`${c.name} (${ui("counter_eggs_aside")})`);
@@ -888,7 +888,7 @@ function renderHumanArea(
         humanAreaEl.prepend(ribbon);
       }
       ribbon.className = "turn-ribbon sanity-ribbon";
-      ribbon.textContent = isZhTheme() ? "🧠 半夜看群" : "🧠 Sanity Check";
+      ribbon.textContent = ui("sanity_ribbon");
     } else if (isHumanActiveTurn) {
       if (!ribbon) {
         ribbon = document.createElement("div");
@@ -1010,7 +1010,7 @@ function renderActionControls(state, interactiveNow = false) {
   const box = document.getElementById("action-controls");
 
   if (!interactiveNow) {
-    const waitSub = isZhTheme() ? "等待其他同事行动..." : "Waiting for other investigators...";
+    const waitSub = ui("waiting_for_others");
     box.innerHTML = `
       <div class="muted" style="margin:auto;text-align:center;line-height:1.5">
         <div style="font-size:0.98rem;color:var(--text);margin-bottom:4px">${escapeHtml(state.status_banner)}</div>
@@ -1021,9 +1021,7 @@ function renderActionControls(state, interactiveNow = false) {
   }
 
   if (state.phase !== "awaiting_move") {
-    const specialMsg = isZhTheme()
-      ? "请在牌桌中央完成特殊结算操作。"
-      : "Complete the special action in the center of the table.";
+    const specialMsg = ui("special_action_hint");
     box.innerHTML = `<div class="muted" style="margin:auto;text-align:center">${escapeHtml(specialMsg)}</div>`;
     return;
   }
@@ -1038,7 +1036,7 @@ function renderActionControls(state, interactiveNow = false) {
   let activeRule = modesForCard.find((m) => m.mode === selectedMode) || modesForCard[0];
   selectedMode = activeRule.mode;
 
-  const cardInfo = state.catalog[selectedCardId];
+  const cardInfo = getActiveCatalog()[selectedCardId];
   const validTargets = activeRule.valid_targets || [];
   const guessOptions = activeRule.guess_options || [];
 
@@ -1056,7 +1054,7 @@ function renderActionControls(state, interactiveNow = false) {
     modesForCard.length > 1
       ? `
       <div>
-        <div class="control-label">${isZhTheme() ? "选择效果（你已卷疯！）" : "Effect Mode (You are Insane!)"}</div>
+        <div class="control-label">${escapeHtml(ui("label_effect_mode"))}</div>
         <div class="control-row">
           <button class="choice-btn ${selectedMode === "sane" ? "active" : ""}" data-mode="sane">${escapeHtml(ui("btn_mode_sane"))}</button>
           <button class="choice-btn ${selectedMode === "insane" ? "active" : ""}" data-mode="insane">✦ ${escapeHtml(ui("btn_mode_insane"))}</button>
@@ -1181,14 +1179,14 @@ async function submitMove(movePayload) {
     if (!res || !res.ok) {
       clearSubmitSafetyTimer();
       pendingSubmission = false;
-      const errText = (res && res.error) || "出牌被拒绝，请重新选择。";
+      const errText = (res && res.error) || ui("move_rejected");
       setText("status-text", errText);
       if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
     }
   } catch (err) {
     clearSubmitSafetyTimer();
     pendingSubmission = false;
-    setText("status-text", "提交失败，请重试。");
+    setText("status-text", ui("submit_failed"));
     if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
   }
 }
@@ -1198,18 +1196,17 @@ function renderCardGuide(catalog, themeId = null) {
   const tid = themeId || getActiveThemeId();
   if (!catalog || lastGuideThemeId === tid) return;
   lastGuideThemeId = tid;
-  const isZh = tid === "zh";
   const cards = Object.values(catalog).sort((a, b) => a.value - b.value || (a.is_insane ? 1 : -1));
   body.innerHTML = `
     <table class="guide-table">
       <thead>
         <tr>
-          <th>${isZh ? "点数" : "Val"}</th>
-          <th>${isZh ? "角色卡" : "Card"}</th>
-          <th>${isZh ? "类型" : "Type"}</th>
-          <th>${isZh ? "张数" : "Qty"}</th>
-          <th>${isZh ? "清醒效果" : "Sane Effect"}</th>
-          <th>${isZh ? "疯狂效果" : "Insane Effect"}</th>
+          <th>${escapeHtml(ui("guide_col_value"))}</th>
+          <th>${escapeHtml(ui("guide_col_card"))}</th>
+          <th>${escapeHtml(ui("guide_col_type"))}</th>
+          <th>${escapeHtml(ui("guide_col_count"))}</th>
+          <th>${escapeHtml(ui("guide_col_sane"))}</th>
+          <th>${escapeHtml(ui("guide_col_insane"))}</th>
         </tr>
       </thead>
       <tbody>
@@ -1258,19 +1255,17 @@ function renderState(state) {
   pendingSubmission = false;
   currentState = state;
 
-  if (state.themes && Object.keys(state.themes).length) {
-    themesMap = state.themes;
-    if (!appliedThemeId && state.theme && themesMap[state.theme]) {
-      selectedThemeId = state.theme;
-    }
+  if (!appliedThemeId && state.theme && themesMap[state.theme]) {
+    selectedThemeId = state.theme;
   }
   applyThemeStaticUI(false);
 
-  if (state.catalog) renderCardGuide(state.catalog, getActiveThemeId());
+  const activeCatalog = getActiveCatalog();
+  if (Object.keys(activeCatalog).length) renderCardGuide(activeCatalog, getActiveThemeId());
   renderLobby(state);
 
   document.getElementById("status-text").textContent =
-    state.last_error || state.status_banner || (isZhTheme() ? "就绪" : "Ready");
+    state.last_error || state.status_banner || ui("status_ready");
   const dot = document.getElementById("status-dot");
   dot.classList.remove("thinking", "your-turn");
   if (interactiveNow) {
@@ -1343,6 +1338,10 @@ async function pollState() {
 }
 
 async function pollLoop() {
+  if (!configLoaded && (await loadConfig())) {
+    // Re-render the current view now that the catalog and UI strings are available.
+    lastSeenVersion = -1;
+  }
   await pollState();
   setTimeout(pollLoop, 250);
 }
@@ -1400,4 +1399,28 @@ document.getElementById("modal-backdrop").onclick = () => {
   document.getElementById("card-guide-modal").classList.add("hidden");
 };
 
-pollLoop();
+let configLoaded = false;
+
+async function loadConfig() {
+  try {
+    const res = await fetch("/api/config", { cache: "no-store" });
+    const cfg = await res.json();
+    if (cfg && cfg.themes && Object.keys(cfg.themes).length) {
+      themesMap = cfg.themes;
+      if (cfg.default_theme && themesMap[cfg.default_theme]) {
+        selectedThemeId = cfg.default_theme;
+      }
+      configLoaded = true;
+      applyThemeStaticUI(true);
+    }
+  } catch (err) {
+    // pollLoop() retries until the config has loaded.
+  }
+  return configLoaded;
+}
+
+function boot() {
+  pollLoop();
+}
+
+boot();

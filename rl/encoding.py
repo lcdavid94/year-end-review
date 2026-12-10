@@ -275,7 +275,7 @@ def action_idx_to_move(state: dict[str, Any], player_id: str, action_idx: int) -
     """Convert a discrete action index back into an engine.apply_move() dict."""
     spec = ACTION_TABLE[action_idx]
     if spec[0] == "rlyeh":
-        return {"end_round": spec[1], "banter": ""}
+        return {"end_round": spec[1]}
 
     _, cid, mode, rel_target, guess = spec
     target_id = None
@@ -288,7 +288,6 @@ def action_idx_to_move(state: dict[str, Any], player_id: str, action_idx: int) -
         "mode": mode,
         "target": target_id,
         "guess": guess,
-        "banter": "",
     }
 
 
@@ -298,7 +297,7 @@ def choose_tillinghast_redistribution(state: dict[str, Any], player_id: str) -> 
     targets = pt.get("targets") or []
     pool = list(pt.get("pool") or [])
     if not targets or not pool:
-        return {"assignments": {}, "banter": ""}
+        return {"assignments": {}}
 
     me = engine.get_player(state, player_id)
     my_ins = engine.insane_discard_count(me)
@@ -331,4 +330,4 @@ def choose_tillinghast_redistribution(state: dict[str, Any], player_id: str) -> 
         t_meta["player_id"]: remaining_sorted[i]
         for i, t_meta in enumerate(sorted_targets)
     }
-    return {"assignments": assignments, "banter": ""}
+    return {"assignments": assignments}

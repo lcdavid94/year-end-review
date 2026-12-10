@@ -271,7 +271,26 @@
     "guide_sane_label": "清醒：",
     "guide_insane_label": "疯狂：",
     "queue_remaining": "还有 {n} 条动态",
-    "confirm_new_game": "确定要放弃当前牌局、返回大厅吗？"
+    "confirm_new_game": "确定要放弃当前牌局、返回大厅吗？",
+    "status_ready": "就绪",
+    "seat_label": "座位 {n}",
+    "label_cpu_name": "花名",
+    "label_cpu_model": "AI 难度",
+    "sanity_ribbon": "🧠 半夜看群",
+    "showdown_hand_label": "手牌：",
+    "btn_view_table": "查看牌桌",
+    "btn_show_result": "查看结算",
+    "waiting_for_others": "等待其他同事行动...",
+    "special_action_hint": "请在牌桌中央完成特殊结算操作。",
+    "label_effect_mode": "选择效果（你已卷疯！）",
+    "move_rejected": "出牌被拒绝，请重新选择。",
+    "submit_failed": "提交失败，请重试。",
+    "guide_col_value": "点数",
+    "guide_col_card": "角色卡",
+    "guide_col_type": "类型",
+    "guide_col_count": "张数",
+    "guide_col_sane": "清醒效果",
+    "guide_col_insane": "疯狂效果"
   },
   "cards": [
     {

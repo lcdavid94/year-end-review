@@ -28,9 +28,10 @@ This starts the local web server and background referee at `http://127.0.0.1:876
 
 - [play_offline.py](play_offline.py) — Single entry point (HTTP server + in-memory `GameSession` + referee thread + local NN bots)
 - [game_session.py](game_session.py) — Thread-safe in-memory state, monotonic `state_version`, and synchronous move validation
-- [server.py](server.py) — HTTP handler & `make_server()` factory serving `static/` and `/api/*`
-- [engine.py](engine.py) — Deterministic 27-card rules engine & leak-proof player views
-- [referee_runner.py](referee_runner.py) — Async referee controller with backend-driven beat pacing
+- [server.py](server.py) — HTTP handler & `make_server()` factory serving `static/`, `/api/config`, and `/api/state`
+- [engine.py](engine.py) — Deterministic 27-card rules engine emitting structured turn/move events
+- [presentation.py](presentation.py) — Pure visual-beat projector & privacy filter for animations
+- [referee_runner.py](referee_runner.py) — Async referee controller animating engine events and driving CPU turns
 - [themes.py](themes.py) & [themes/zh.json](themes/zh.json) — Chinese workplace card catalog & UI strings
 - [rl/](rl/) — PyTorch MLP + PPO self-play environment, observation encoder, trainer (`rl/train_ppo.py`), and CPU inference wrapper (`rl/nn_agent.py`)
 - [static/](static/) — Web UI (`index.html`, `styles.css`, `app.js`, `img/`)

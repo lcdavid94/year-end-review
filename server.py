@@ -58,8 +58,12 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        if self.path.split("?")[0] == "/api/state":
+        route = self.path.split("?")[0]
+        if route == "/api/state":
             self._send_json(self.server.session.get_view())
+            return
+        if route == "/api/config":
+            self._send_json(self.server.session.get_config())
             return
         super().do_GET()
 
