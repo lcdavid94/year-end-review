@@ -2,14 +2,19 @@
 """
 Local HTTP Server for 《年终述职》 (Year-End Review Card Game).
 
-Games live in a GameRegistry; every per-game route is scoped by game id:
-- GET  /api/config                       static themes + card catalog (shared by all games)
-- POST /api/games                        create a game (optional body: {"theme": ...}) -> {"game_id": ...}
-- GET  /api/games/<id>/state             latest published human view (never leaks hidden CPU hands)
-- POST /api/games/<id>/move              validated synchronously under the session lock; 400 on rejection
+Games live in a GameRegistry; every per-game route is scoped by game id. The caller's identity comes ONLY
+from the `X-Seat-Token` header (issued when creating or joining a game), never from the request body.
+
+- GET  /api/config                     static themes + card catalog (shared by all games)
+- POST /api/games                      create a game; the creator holds the host seat
+                                       -> {"game_id", "token", "player_id"}
+- GET  /api/games/<id>/state           the caller's own view (+ "seats", "me"); without a seat: a "join" view
+- POST /api/games/<id>/join            {"name"} take the first open seat (lobby only) -> {"token", "player_id"}
+- POST /api/games/<id>/seats           host only, lobby only: {"index", "kind"?, "name"?, "model"?}
+- POST /api/games/<id>/move            the caller's move; validated synchronously, 400 on rejection
 - POST /api/games/<id>/new-game|next-round|lobby
-                                         submitted to that game's referee asyncio.Queue
-Unknown game ids return 404 with {"code": "game_not_found"}.
+                                       host only; submitted to that game's referee asyncio.Queue
+Unknown game ids return 404 {"code": "game_not_found"}; missing/invalid seats 403; seat conflicts 409.
 """
 
 from __future__ import annotations
@@ -22,14 +27,14 @@ from typing import Any
 
 import themes
 from game_registry import GAME_ID_RE, GameRegistry, RegistryFullError
+from game_session import GameSession, SeatError
 
 ROOT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = ROOT_DIR / "static"
 
-# Every request currently acts as the single local human seat. Step 2 of online play replaces this with
-# the player id bound to the caller's seat token; nothing else should assume a player id.
-LOCAL_PLAYER_ID = "human"
-
+TOKEN_HEADER = "X-Seat-Token"
+_HOST_ACTIONS = {"seats", "new-game", "next-round", "lobby"}
+_POST_ACTIONS = _HOST_ACTIONS | {"join", "move"}
 _EVENT_ROUTES = {
     "new-game": "new_game",
     "next-round": "next_round",
@@ -84,6 +89,15 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _token(self) -> str | None:
+        return self.headers.get(TOKEN_HEADER) or None
+
+    def _send_forbidden(self, error: str) -> None:
+        self._send_json({"ok": False, "error": error, "code": "forbidden"}, HTTPStatus.FORBIDDEN)
+
+    def _state_payload(self, session: GameSession) -> dict[str, Any]:
+        return session.state_payload(self._token())
+
     def _send_game_not_found(self) -> None:
         self._send_json({"ok": False, "error": "Game not found", "code": "game_not_found"}, HTTPStatus.NOT_FOUND)
 
@@ -108,11 +122,7 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
             if session is None:
                 self._send_game_not_found()
                 return
-            view = session.get_view(LOCAL_PLAYER_ID)
-            if view is None:
-                self._send_json({"ok": False, "error": "You have no seat in this game."}, HTTPStatus.FORBIDDEN)
-                return
-            self._send_json(view)
+            self._send_json(self._state_payload(session))
             return
         if route.startswith("/api/"):
             self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -131,8 +141,13 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
         try:
             if route == "/api/games":
                 theme = body.get("theme")
-                game_id, _session = registry.create_game(theme if isinstance(theme, str) else None)
-                self._send_json({"ok": True, "game_id": game_id}, HTTPStatus.CREATED)
+                game_id, session = registry.create_game(theme if isinstance(theme, str) else None)
+                if body.get("name"):
+                    session.configure_seat(0, name=body.get("name"))
+                self._send_json(
+                    {"ok": True, "game_id": game_id, "token": session.host_token, "player_id": session.seats[0]["id"]},
+                    HTTPStatus.CREATED,
+                )
                 return
 
             scoped = _split_game_route(route)
@@ -140,7 +155,7 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
                 return
             game_id, action = scoped
-            if action != "move" and action not in _EVENT_ROUTES:
+            if action not in _POST_ACTIONS:
                 self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
                 return
             session = registry.get(game_id)
@@ -148,15 +163,36 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                 self._send_game_not_found()
                 return
 
+            if action == "join":
+                token, player_id = session.join(body.get("name"))
+                self._send_json({"ok": True, "token": token, "player_id": player_id})
+                return
+
+            token = self._token()
+            player_id = session.player_id_for_token(token)
+            if player_id is None:
+                self._send_forbidden("You have no seat in this game.")
+                return
+            if action in _HOST_ACTIONS and not session.is_host_token(token):
+                self._send_forbidden("Only the host can do that.")
+                return
+
             if action == "move":
-                ok, err = session.validate_human_move(body, LOCAL_PLAYER_ID)
+                ok, err = session.validate_human_move(body, player_id)
                 if not ok:
                     self._send_json({"ok": False, "error": err}, HTTPStatus.BAD_REQUEST)
                     return
-                session.submit({"type": "human_move", "player_id": LOCAL_PLAYER_ID, "payload": body})
+                session.submit({"type": "human_move", "player_id": player_id, "payload": body})
+            elif action == "seats":
+                session.configure_seat(body.get("index"), body.get("kind"), body.get("name"), body.get("model"))
+            elif action == "new-game":
+                config = session.begin_match(body.get("theme"), body.get("sanity_check_stop_on_insane", True))
+                session.submit({"type": "new_game", "payload": config})
             else:
                 session.submit({"type": _EVENT_ROUTES[action], "payload": body})
             self._send_json({"ok": True})
+        except SeatError as exc:
+            self._send_json({"ok": False, "error": str(exc), "code": "seat_conflict"}, HTTPStatus.CONFLICT)
         except RegistryFullError as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
         except Exception as exc:

@@ -5,7 +5,7 @@ let currentState = null;
 let prevStateSnapshot = null;
 let lastSeenSessionId = null;
 let lastSeenVersion = -1;
-let forceLobby = false;
+let lastSeenViewerId = null;
 let pendingSubmission = false;
 let submitSafetyTimer = null;
 
@@ -25,8 +25,22 @@ let lastHandRenderKey = "";
 let prevRenderedLogSeq = 0;
 let resultModalDismissedKey = null;
 
+// "join" is the lobby screen for a visitor who has no seat yet.
+function isLobbyPhase(phase) {
+  return phase === "lobby" || phase === "join";
+}
+
+function myInfo(state = currentState) {
+  return (state && state.me) || null;
+}
+
+function amHost(state = currentState) {
+  const me = myInfo(state);
+  return Boolean(me && me.is_host);
+}
+
 function getActiveThemeId() {
-  const showLobby = forceLobby || !currentState || currentState.phase === "lobby";
+  const showLobby = !currentState || isLobbyPhase(currentState.phase);
   if (showLobby) return selectedThemeId;
   return (currentState && currentState.theme) || selectedThemeId || "zh";
 }
@@ -85,14 +99,47 @@ function handleGameNotFound(res, requestedId) {
   return false;
 }
 
+// Seat tokens: one per game, kept in this browser. The server knows who we are only from this token.
+function tokenKey(id) {
+  return `seat-token:${id}`;
+}
+
+function seatToken(id = gameId) {
+  if (!id) return null;
+  try {
+    return window.localStorage.getItem(tokenKey(id));
+  } catch (err) {
+    return null;
+  }
+}
+
+function saveSeatToken(id, token) {
+  try {
+    window.localStorage.setItem(tokenKey(id), token);
+  } catch (err) {
+    // Private mode without storage: the seat lasts until this tab reloads.
+  }
+  memoryTokens[id] = token;
+}
+
+const memoryTokens = {};
+
+function authHeaders(id) {
+  const token = seatToken(id) || (id && memoryTokens[id]);
+  return token ? { "X-Seat-Token": token } : {};
+}
+
 async function createGame() {
-  const res = await postJson("/api/games", { theme: selectedThemeId });
+  const nameInput = document.getElementById("human-name");
+  const name = nameInput && nameInput.dataset.userEdited ? nameInput.value.trim() : "";
+  const res = await postJson("/api/games", { theme: selectedThemeId, name }, null);
   if (!res || !res.ok || !res.game_id) {
     const err = new Error((res && res.error) || "Could not create a game.");
     err.isCreateGameError = true;
     throw err;
   }
   gameId = res.game_id;
+  if (res.token) saveSeatToken(gameId, res.token);
   const url = new URL(window.location.href);
   url.searchParams.set("game", gameId);
   window.history.replaceState(null, "", url);
@@ -100,10 +147,10 @@ async function createGame() {
   lastSeenVersion = -1;
 }
 
-async function postJson(url, payload = {}) {
+async function postJson(url, payload = {}, id = gameId) {
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders(id) },
     body: JSON.stringify(payload),
   });
   return res.json();
@@ -160,50 +207,137 @@ function applyThemeStaticUI(force = false) {
   if (theme.catalog) renderCardGuide(theme.catalog, theme.id);
 }
 
-function renderLobby(state, forceResetDefaults = false) {
+// The lobby is server-driven: seats come from state.seats. Only the host can edit; everyone else sees
+// the same table read-only. Visitors without a seat get the join panel instead.
+let lobbyRenderKey = "";
+
+function renderLobby(state) {
   const container = document.getElementById("cpu-config-list");
-  if (!container) return;
+  if (!container || !state) return;
+  const seats = state.seats || [];
+  const me = myInfo(state);
+  const isHost = amHost(state);
+  const joinView = state.phase === "join";
 
-  if (!forceResetDefaults && container.dataset.initialized === selectedThemeId) return;
-  container.dataset.initialized = selectedThemeId;
+  const shareInput = document.getElementById("share-link");
+  if (shareInput && gameId) shareInput.value = `${window.location.origin}/?game=${gameId}`;
+  setText("label-share-link", ui("share_link_label"));
 
-  const theme = getActiveTheme();
-  const meta = (theme && theme.meta) || {};
-  const humanInput = document.getElementById("human-name");
-  if (humanInput && (forceResetDefaults || !humanInput.dataset.userEdited)) {
-    humanInput.value = meta.default_human_name || "You";
+  document.getElementById("join-panel").classList.toggle("hidden", !joinView);
+  document.getElementById("lobby-config").classList.toggle("hidden", joinView);
+  if (joinView) {
+    setText("join-heading", ui("join_heading"));
+    setText(
+      "join-note",
+      state.match_running ? ui("join_match_running") : state.joinable ? ui("join_note") : ui("join_full")
+    );
+    const joinBtn = document.getElementById("btn-join");
+    if (!joinBtn.dataset.busy) {
+      joinBtn.disabled = !state.joinable;
+      joinBtn.textContent = ui("btn_join");
+    }
+    document.getElementById("join-name").placeholder = ui("cpu_name_placeholder");
+    return;
   }
 
-  const defaults = meta.default_cpus || (state && state.default_cpus) || [];
+  const mySeat = seats.find((seat) => me && seat.id === me.player_id);
+  const nameInput = document.getElementById("human-name");
+  if (nameInput && mySeat && document.activeElement !== nameInput) nameInput.value = mySeat.name;
+  if (nameInput) nameInput.disabled = !isHost;
+  document.getElementById("sanity-mode").disabled = !isHost;
+
+  const openSeats = seats.filter((seat) => seat.kind === "open").length;
+  const startBtn = document.getElementById("btn-start-match");
+  startBtn.classList.toggle("hidden", !isHost);
+  if (!startBtn.dataset.busy) startBtn.disabled = openSeats > 0;
+  setText("lobby-hint", !isHost ? ui("waiting_for_host") : openSeats ? ui("start_blocked_open") : "");
+
+  // Re-render the seat boxes only when something changed and the host isn't editing one of them.
+  const key = JSON.stringify([seats, isHost, me && me.player_id, getActiveThemeId()]);
+  if (key === lobbyRenderKey || container.contains(document.activeElement)) return;
+  lobbyRenderKey = key;
+
   const modelOptions = [
     { value: "nn_easy", label: ui("model_nn_easy") },
     { value: "nn_medium", label: ui("model_nn_medium") },
     { value: "nn_hard", label: ui("model_nn_hard") },
   ];
+  const dis = isHost ? "" : "disabled";
 
-  container.innerHTML = defaults
-    .map((cpu, idx) => {
-      const modelOpts = modelOptions
-        .map(
-          (m) =>
-            `<option value="${m.value}" ${m.value === (cpu.model || "nn_easy") ? "selected" : ""}>${escapeHtml(m.label)}</option>`
-        )
-        .join("");
-      return `
-        <div class="cpu-config-box" data-cpu-index="${idx}">
-          <h4>${escapeHtml(ui("seat_label", { n: idx + 2 }))} (${escapeHtml(cpu.id)})</h4>
+  container.innerHTML = seats
+    .map((seat) => {
+      const isMe = Boolean(me && seat.id === me.player_id);
+      const tags = `${seat.is_host ? ui("host_tag") : ""}${isMe ? ui("seat_you") : ""}`;
+      let kindHtml = "";
+      if (!seat.is_host) {
+        const opts = [
+          seat.kind === "human"
+            ? `<option value="friend" selected>${escapeHtml(ui("seat_kind_friend", { name: seat.name }))}</option>`
+            : "",
+          `<option value="ai" ${seat.kind === "ai" ? "selected" : ""}>${escapeHtml(ui("seat_kind_ai"))}</option>`,
+          `<option value="open" ${seat.kind === "open" ? "selected" : ""}>${escapeHtml(ui("seat_kind_open"))}</option>`,
+        ].join("");
+        kindHtml = `
+          <div class="form-group">
+            <label>${escapeHtml(ui("label_seat_kind"))}</label>
+            <select class="seat-kind" ${dis}>${opts}</select>
+          </div>`;
+      }
+      let bodyHtml;
+      if (seat.kind === "ai") {
+        const modelOpts = modelOptions
+          .map((m) => `<option value="${m.value}" ${m.value === seat.model ? "selected" : ""}>${escapeHtml(m.label)}</option>`)
+          .join("");
+        bodyHtml = `
           <div class="form-group">
             <label>${escapeHtml(ui("label_cpu_name"))}</label>
-            <input type="text" class="cpu-name" value="${escapeHtml(cpu.name)}" placeholder="${escapeHtml(ui("cpu_name_placeholder"))}" maxlength="28" />
+            <input type="text" class="seat-name" value="${escapeHtml(seat.name)}" maxlength="24" ${dis} />
           </div>
           <div class="form-group">
             <label>${escapeHtml(ui("label_cpu_model"))}</label>
-            <select class="cpu-model">${modelOpts}</select>
-          </div>
-        </div>
-      `;
+            <select class="seat-model" ${dis}>${modelOpts}</select>
+          </div>`;
+      } else if (seat.kind === "open") {
+        bodyHtml = `<div class="seat-status">${escapeHtml(ui("seat_waiting_friend"))}</div>`;
+      } else {
+        bodyHtml = `<div class="seat-status joined">${escapeHtml(seat.name)}${escapeHtml(tags)}</div>`;
+      }
+      return `
+        <div class="cpu-config-box ${isMe ? "is-you" : ""}" data-seat-index="${seat.index}">
+          <h4>${escapeHtml(ui("seat_label", { n: seat.index + 1 }))}</h4>
+          ${kindHtml}
+          ${bodyHtml}
+        </div>`;
     })
     .join("");
+}
+
+async function sendSeatChange(payload) {
+  const requestedId = gameId;
+  let res = null;
+  try {
+    res = await postJson(gameUrl("seats", requestedId), payload, requestedId);
+  } catch (err) {
+    res = null;
+  }
+  lobbyRenderKey = ""; // re-render from the server's answer on the next poll, success or not
+  if (!res || !res.ok) {
+    setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+  }
+}
+
+// Host only: send every player back to the lobby (seats are kept).
+async function backToLobby() {
+  const requestedId = gameId;
+  let res = null;
+  try {
+    res = await postJson(gameUrl("lobby", requestedId), { theme: selectedThemeId }, requestedId);
+  } catch (err) {
+    res = null;
+  }
+  if (!res || !res.ok) {
+    setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+  }
 }
 
 function renderStatusChip(p) {
@@ -683,7 +817,7 @@ function renderTableCenter(state, prev, stepMeta) {
       const requestedId = gameId;
       let res = null;
       try {
-        res = await postJson(gameUrl("next-round", requestedId), {});
+        res = await postJson(gameUrl("next-round", requestedId), {}, requestedId);
       } catch (err) {
         res = null;
       }
@@ -701,10 +835,7 @@ function renderTableCenter(state, prev, stepMeta) {
     const triggerPlayAgain = () => {
       resultModalDismissedKey = null;
       if (resModal) resModal.classList.add("hidden");
-      forceLobby = true;
-      applyThemeStaticUI(true);
-      renderLobby(currentState || {}, false);
-      updateVisibility();
+      backToLobby();
     };
 
     const dismissResultModal = () => {
@@ -713,7 +844,10 @@ function renderTableCenter(state, prev, stepMeta) {
     };
 
     const heading = isMatch ? ui("match_over_title") : ui("round_over_title", { round: rr.round });
-    const primaryModalBtn = isMatch
+    const waitingBtn = `<button class="btn btn-primary" disabled>${escapeHtml(ui("waiting_for_host_short"))}</button>`;
+    const primaryModalBtn = !amHost(state)
+      ? waitingBtn
+      : isMatch
       ? `<button class="btn btn-primary" id="btn-result-new-game">${escapeHtml(primaryLabel)}</button>`
       : `<button class="btn btn-primary js-next-round-btn" id="btn-next-round" ${pendingSubmission ? "disabled" : ""}>${escapeHtml(primaryLabel)}</button>`;
 
@@ -746,7 +880,9 @@ function renderTableCenter(state, prev, stepMeta) {
     if (newBtn) newBtn.onclick = triggerPlayAgain;
 
     if (cornerActions) {
-      const cornerPrimaryBtn = isMatch
+      const cornerPrimaryBtn = !amHost(state)
+        ? waitingBtn
+        : isMatch
         ? `<button class="btn btn-primary" id="btn-corner-new-game">${escapeHtml(primaryLabel)}</button>`
         : `<button class="btn btn-primary js-next-round-btn" id="btn-corner-next-round" ${pendingSubmission ? "disabled" : ""}>${escapeHtml(primaryLabel)}</button>`;
       cornerActions.classList.remove("hidden");
@@ -1256,7 +1392,7 @@ async function submitMove(movePayload) {
   }, 8000);
 
   try {
-    const res = await postJson(gameUrl("move", requestedId), movePayload);
+    const res = await postJson(gameUrl("move", requestedId), movePayload, requestedId);
     if (!res || !res.ok) {
       clearSubmitSafetyTimer();
       pendingSubmission = false;
@@ -1312,7 +1448,7 @@ function renderCardGuide(catalog, themeId = null) {
 function updateVisibility() {
   const lobby = document.getElementById("lobby-view");
   const table = document.getElementById("table-view");
-  const showLobby = forceLobby || !currentState || currentState.phase === "lobby";
+  const showLobby = !currentState || isLobbyPhase(currentState.phase);
   lobby.classList.toggle("hidden", !showLobby);
   table.classList.toggle("hidden", showLobby);
 }
@@ -1345,19 +1481,20 @@ function renderState(state) {
   if (Object.keys(activeCatalog).length) renderCardGuide(activeCatalog, getActiveThemeId());
   renderLobby(state);
 
+  document.getElementById("btn-new-game-header").classList.toggle("hidden", !amHost(state) || isLobbyPhase(state.phase));
   document.getElementById("status-text").textContent =
-    state.last_error || state.status_banner || ui("status_ready");
+    state.last_error || state.status_banner || (state.phase === "join" ? ui("join_heading") : ui("status_ready"));
   const dot = document.getElementById("status-dot");
   dot.classList.remove("thinking", "your-turn");
   if (interactiveNow) {
     dot.classList.add("your-turn");
-  } else if (state.phase && !["lobby", "round_over", "match_over"].includes(state.phase)) {
+  } else if (state.phase && !isLobbyPhase(state.phase) && !["round_over", "match_over"].includes(state.phase)) {
     dot.classList.add("thinking");
   }
 
   updateVisibility();
 
-  if (state.phase && state.phase !== "lobby" && !forceLobby) {
+  if (state.phase && !isLobbyPhase(state.phase)) {
     renderOpponents(
       state,
       prev,
@@ -1393,7 +1530,7 @@ async function pollState() {
   try {
     await ensureGame();
     const requestedId = gameId;
-    const res = await fetch(gameUrl("state", requestedId), { cache: "no-store" });
+    const res = await fetch(gameUrl("state", requestedId), { cache: "no-store", headers: authHeaders(requestedId) });
     if (gameId !== requestedId) return; // The page switched games meanwhile; this reply is stale.
     if (res.status === 404) {
       // Game expired or the server restarted: start a fresh one on the next poll.
@@ -1408,12 +1545,19 @@ async function pollState() {
       lastSeenVersion = -1;
     }
     const ver = typeof data.state_version === "number" ? data.state_version : -1;
-    if (sessionChanged || ver > lastSeenVersion) {
+    // The version tracks the game, not who is looking: joining (or being removed) changes what this
+    // browser should see without a new version, and a reply sent before the token existed may carry the
+    // same version as the first one after. So a change of identity always re-renders.
+    const viewer = data.me ? data.me.player_id : null;
+    const viewerChanged = viewer !== lastSeenViewerId;
+    if (sessionChanged || viewerChanged || ver > lastSeenVersion) {
       lastSeenVersion = ver;
+      lastSeenViewerId = viewer;
       const isReset =
         sessionChanged ||
+        viewerChanged ||
         !currentState ||
-        data.phase === "lobby" ||
+        isLobbyPhase(data.phase) ||
         data.match_id !== currentState.match_id;
       if (isReset) {
         prevRenderedLogSeq = 0;
@@ -1445,58 +1589,115 @@ document.getElementById("human-name").addEventListener("input", (e) => {
 document.getElementById("btn-start-match").onclick = async () => {
   const btn = document.getElementById("btn-start-match");
   btn.disabled = true;
+  btn.dataset.busy = "1";
   btn.textContent = ui("starting_match");
-
-  const theme = getActiveTheme();
-  const defaultHuman = (theme && theme.meta && theme.meta.default_human_name) || "You";
-
-  const cpus = Array.from(document.querySelectorAll(".cpu-config-box")).map((box, idx) => ({
-    id: `cpu-${idx + 1}`,
-    name: box.querySelector(".cpu-name").value.trim() || `CPU ${idx + 1}`,
-    model: box.querySelector(".cpu-model").value,
-  }));
-
-  const payload = {
-    theme: selectedThemeId,
-    human_name: document.getElementById("human-name").value.trim() || defaultHuman,
-    sanity_check_stop_on_insane: document.getElementById("sanity-mode").value === "one_by_one",
-    cpus,
-  };
-
   const resetButton = () => {
+    delete btn.dataset.busy;
     btn.disabled = false;
     btn.textContent = ui("btn_start_match");
   };
+
+  const requestedId = gameId;
   let res = null;
   try {
-    await ensureGame();
-    let requestedId = gameId;
-    res = await postJson(gameUrl("new-game", requestedId), payload);
-    if (handleGameNotFound(res, requestedId)) {
-      // Expired between the last poll and this click: start the match in a fresh game instead.
-      await ensureGame();
-      requestedId = gameId;
-      res = await postJson(gameUrl("new-game", requestedId), payload);
+    // Make sure the host's latest name edit is saved before the seats become a match.
+    const nameInput = document.getElementById("human-name");
+    const hostSeat = ((currentState && currentState.seats) || [])[0];
+    const typed = nameInput.value.trim();
+    if (hostSeat && typed && typed !== hostSeat.name) {
+      await postJson(gameUrl("seats", requestedId), { index: 0, name: typed }, requestedId);
     }
+    res = await postJson(
+      gameUrl("new-game", requestedId),
+      {
+        theme: selectedThemeId,
+        sanity_check_stop_on_insane: document.getElementById("sanity-mode").value === "one_by_one",
+      },
+      requestedId
+    );
   } catch (err) {
-    res = { ok: false, error: (err && err.isCreateGameError && err.message) || ui("submit_failed") };
+    res = null;
   }
   if (!res || !res.ok) {
-    setText("status-text", (res && res.error) || ui("submit_failed"));
+    setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
     resetButton();
     return;
   }
-  forceLobby = false;
   document.getElementById("status-text").textContent = ui("starting_match");
   setTimeout(resetButton, 1500);
 };
 
+document.getElementById("human-name").addEventListener("change", (e) => {
+  if (amHost() && currentState && currentState.phase === "lobby") sendSeatChange({ index: 0, name: e.target.value });
+});
+
+document.getElementById("cpu-config-list").addEventListener("change", (e) => {
+  const box = e.target.closest("[data-seat-index]");
+  if (!box || !amHost()) return;
+  const payload = { index: Number(box.dataset.seatIndex) };
+  if (e.target.classList.contains("seat-kind")) {
+    if (e.target.value === "friend") return;
+    payload.kind = e.target.value;
+  } else if (e.target.classList.contains("seat-name")) {
+    payload.name = e.target.value;
+  } else if (e.target.classList.contains("seat-model")) {
+    payload.model = e.target.value;
+  } else {
+    return;
+  }
+  e.target.blur(); // let the seat boxes re-render with the server's answer
+  sendSeatChange(payload);
+});
+
+// renderLobby skips redrawing the seats while the host is editing one; once focus leaves them, catch up
+// on anything that changed meanwhile (e.g. a friend joined) without waiting for the next version.
+document.getElementById("cpu-config-list").addEventListener("focusout", () => {
+  setTimeout(() => {
+    if (currentState && isLobbyPhase(currentState.phase)) renderLobby(currentState);
+  }, 0);
+});
+
+document.getElementById("btn-copy-link").onclick = async () => {
+  const input = document.getElementById("share-link");
+  const btn = document.getElementById("btn-copy-link");
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch (err) {
+    input.select();
+    document.execCommand("copy");
+  }
+  btn.textContent = ui("link_copied");
+  setTimeout(() => (btn.textContent = ui("btn_copy_link")), 1500);
+};
+
+document.getElementById("btn-join").onclick = async () => {
+  const btn = document.getElementById("btn-join");
+  btn.disabled = true;
+  btn.dataset.busy = "1";
+  btn.textContent = ui("joining");
+  const requestedId = gameId;
+  let res = null;
+  try {
+    res = await postJson(gameUrl("join", requestedId), { name: document.getElementById("join-name").value.trim() }, null);
+  } catch (err) {
+    res = null;
+  }
+  delete btn.dataset.busy;
+  if (res && res.ok && res.token) {
+    saveSeatToken(requestedId, res.token);
+    lastSeenVersion = -1;
+    lobbyRenderKey = "";
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = ui("btn_join");
+  setText("join-note", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+};
+
 document.getElementById("btn-new-game-header").onclick = () => {
-  forceLobby = !forceLobby;
-  if (currentState && currentState.phase === "lobby") forceLobby = true;
-  applyThemeStaticUI(true);
-  renderLobby(currentState || {}, false);
-  updateVisibility();
+  if (!amHost() || !currentState || isLobbyPhase(currentState.phase)) return;
+  const finished = ["round_over", "match_over"].includes(currentState.phase);
+  if (finished || window.confirm(ui("confirm_back_to_lobby"))) backToLobby();
 };
 
 document.getElementById("btn-card-guide").onclick = () => {

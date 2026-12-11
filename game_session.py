@@ -10,12 +10,19 @@ Guarantees:
 - `committed_state` is updated ONLY on `commit=True` (never overwritten by animation previews).
 - Synchronous human-move validation under the lock so HTTP POST /api/move returns 400 immediately
   on illegal moves without blocking on CPU animations.
+- Seats (online play): engine.SEAT_COUNT seats in turn order; seat 0 is the host. Each human seat owns a
+  secret token; the HTTP layer resolves the caller's player id from that token only. Seats can be
+  configured and joined only in the lobby, and are locked from the moment a match start is accepted
+  (`begin_match`) until the table returns to the lobby, so the running match and the seats always agree.
+  Every change bumps `state_version` so all browsers re-render.
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import hmac
+import secrets
 import threading
 import uuid
 from typing import Any
@@ -23,6 +30,19 @@ from typing import Any
 import engine
 import presentation as presentation_mod
 import themes
+
+
+AI_MODELS = ("nn_easy", "nn_medium", "nn_hard")
+MAX_NAME_LEN = 24
+
+
+class SeatError(ValueError):
+    """A seat operation that is not allowed right now (no open seat, not in the lobby, bad input)."""
+
+
+def _clean_name(name: Any, fallback: str) -> str:
+    text = str(name or "").strip()[:MAX_NAME_LEN]
+    return text or fallback
 
 
 class GameSession:
@@ -39,7 +59,176 @@ class GameSession:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
 
+        self.theme_id = themes.normalize_theme(theme_id)
+        meta = themes.load_theme(self.theme_id)["meta"]
+        self._default_ai_names = {i: c["name"] for i, c in enumerate(meta["default_cpus"], start=1)}
+        self._seats_locked = False  # True from an accepted match start until the next lobby
+        self.seats: list[dict[str, Any]] = [
+            {
+                "id": "p1",
+                "kind": "human",
+                "name": meta["default_human_name"],
+                "model": None,
+                "token": secrets.token_urlsafe(18),
+            }
+        ]
+        for i, cpu in enumerate(meta["default_cpus"][: engine.SEAT_COUNT - 1], start=2):
+            self.seats.append(
+                {"id": f"p{i}", "kind": "ai", "name": cpu["name"], "model": cpu.get("model") or "nn_easy", "token": None}
+            )
+
         self.publish_lobby(theme_id=theme_id)
+
+    # ---- Seats & tokens -------------------------------------------------------------------------
+
+    @property
+    def host_token(self) -> str:
+        return self.seats[0]["token"]
+
+    def _seat_for_token(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        for seat in self.seats:
+            if seat["token"] and hmac.compare_digest(seat["token"], token):
+                return seat
+        return None
+
+    def player_id_for_token(self, token: str | None) -> str | None:
+        with self.lock:
+            seat = self._seat_for_token(token)
+            return seat["id"] if seat else None
+
+    def is_host_token(self, token: str | None) -> bool:
+        with self.lock:
+            return self._seat_for_token(token) is self.seats[0]
+
+    def public_seats(self) -> list[dict[str, Any]]:
+        """Seat list safe to show anyone (never includes tokens)."""
+        with self.lock:
+            return [
+                {
+                    "index": i,
+                    "id": s["id"],
+                    "kind": s["kind"],
+                    "name": s["name"],
+                    "model": s["model"],
+                    "is_host": i == 0,
+                }
+                for i, s in enumerate(self.seats)
+            ]
+
+    def state_payload(self, token: str | None) -> dict[str, Any]:
+        """Everything GET /state returns for the holder of `token`, read under one lock so the seats,
+        the view and `me` always come from the same moment.
+
+        Without a seat (or, defensively, with a seat the running match doesn't include) the caller gets
+        only what's needed to offer joining, never a player's view.
+        """
+        with self.lock:
+            seat = self._seat_for_token(token)
+            seats = self.public_seats()
+            view = self.get_view(seat["id"]) if seat else None
+            if view is None:
+                lobby = self.view.get("phase") == "lobby"
+                return {
+                    "phase": "join",
+                    "joinable": lobby and not self._seats_locked and any(s["kind"] == "open" for s in seats),
+                    "match_running": not lobby,
+                    "theme": self.theme_id,
+                    "session_id": self.session_id,
+                    "state_version": self.version,
+                    "seats": seats,
+                    "me": None,
+                }
+            return dict(view, seats=seats, me={"player_id": seat["id"], "is_host": seat is self.seats[0]})
+
+    def in_lobby(self) -> bool:
+        with self.lock:
+            return self.view.get("phase") == "lobby"
+
+    def _require_lobby(self) -> None:
+        if self.view.get("phase") != "lobby" or self._seats_locked:
+            raise SeatError("Seats can only be changed in the lobby, before the match starts.")
+
+    def _fallback_name(self, index: int) -> str:
+        return themes.t(self.theme_id, "default_player_name", n=index + 1)
+
+    def _bump_lobby(self) -> None:
+        """Republish the lobby view under a new version so every browser sees the seat change."""
+        self.version += 1
+        self.view = dict(self.view, state_version=self.version)
+
+    def join(self, name: Any) -> tuple[str, str]:
+        """Take the first open seat; returns (token, player_id)."""
+        with self.lock:
+            self._require_lobby()
+            for i, seat in enumerate(self.seats):
+                if seat["kind"] == "open":
+                    seat.update(kind="human", name=_clean_name(name, self._fallback_name(i)), model=None,
+                                token=secrets.token_urlsafe(18))
+                    self._bump_lobby()
+                    return seat["token"], seat["id"]
+            raise SeatError("No open seats left in this game.")
+
+    def configure_seat(self, index: Any, kind: Any = None, name: Any = None, model: Any = None) -> None:
+        """Host-only (enforced by the caller): rename a seat, or switch seats 2+ between AI and open.
+
+        Switching a joined friend's seat to AI or open removes them (their token stops working).
+        """
+        with self.lock:
+            self._require_lobby()
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(self.seats):
+                raise SeatError("Unknown seat.")
+            seat = self.seats[index]
+            if index == 0:
+                if kind not in (None, "human"):
+                    raise SeatError("The host seat is always the host.")
+            elif kind is not None:
+                if kind not in ("ai", "open"):
+                    raise SeatError("A seat can only be set to AI or open.")
+                if kind != seat["kind"]:
+                    seat["token"] = None
+                    seat["kind"] = kind
+                    seat["model"] = "nn_easy" if kind == "ai" else None
+                    if kind == "ai":
+                        fallback_ai = themes.t(self.theme_id, "default_ai_name", n=index + 1)
+                        seat["name"] = self._default_ai_names.get(index, fallback_ai)
+                    else:
+                        seat["name"] = ""
+            if model is not None:
+                if seat["kind"] != "ai" or model not in AI_MODELS:
+                    raise SeatError("Invalid AI difficulty.")
+                seat["model"] = model
+            if name is not None and seat["kind"] in ("human", "ai"):
+                seat["name"] = _clean_name(name, seat["name"] or self._fallback_name(index))
+            self._bump_lobby()
+
+    def begin_match(self, theme: Any = None, sanity_check_stop_on_insane: Any = True) -> dict[str, Any]:
+        """Accept a match start: build its config and lock the seats until the table returns to the lobby.
+
+        Without the lock, a seat could change between this moment and the referee publishing the match
+        (removing a friend whose seat the match still expects, or seating someone the match treats as AI).
+        Starting again while locked (a restart) is fine: the seats are unchanged.
+        """
+        with self.lock:
+            config = self.match_config(theme, sanity_check_stop_on_insane)
+            self._seats_locked = True
+            return config
+
+    def match_config(self, theme: Any = None, sanity_check_stop_on_insane: Any = True) -> dict[str, Any]:
+        """Build engine.create_match's config from the seats; refuses while a seat is still open."""
+        with self.lock:
+            waiting = [i + 1 for i, s in enumerate(self.seats) if s["kind"] == "open"]
+            if waiting:
+                raise SeatError(f"Waiting for players to join seat(s) {', '.join(map(str, waiting))}.")
+            return {
+                "theme": theme,
+                "sanity_check_stop_on_insane": bool(sanity_check_stop_on_insane),
+                "seats": [
+                    {"id": s["id"], "name": s["name"], "is_human": s["kind"] == "human", "model": s["model"]}
+                    for s in self.seats
+                ],
+            }
 
     def attach_loop(
         self,
@@ -57,10 +246,12 @@ class GameSession:
     def publish_lobby(self, theme_id: str | None = None) -> dict[str, Any]:
         tid = themes.normalize_theme(theme_id)
         with self.lock:
+            self.theme_id = tid
             self.version += 1
             self.committed_state = None
             self._live_state = None
             self.human_move_pending = False
+            self._seats_locked = False
             view: dict[str, Any] = {
                 "phase": "lobby",
                 "theme": tid,

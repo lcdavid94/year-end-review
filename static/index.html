@@ -36,6 +36,25 @@
           年底了，部门里只剩一个 <strong>S 绩效名额</strong>，还有人传公司要裁员。每个人手里那张牌，就是你眼下的靠山或筹码；一局结束时，谁的靠山最硬，谁就赢下这一局。
         </p>
 
+        <div class="share-box" id="share-box">
+          <label for="share-link" id="label-share-link">邀请链接</label>
+          <div class="share-row">
+            <input id="share-link" type="text" readonly />
+            <button class="btn btn-ghost" id="btn-copy-link">复制链接</button>
+          </div>
+        </div>
+
+        <!-- Shown to visitors without a seat -->
+        <div class="join-panel hidden" id="join-panel">
+          <h3 class="section-title" id="join-heading">加入牌桌</h3>
+          <p class="join-note" id="join-note"></p>
+          <div class="share-row">
+            <input id="join-name" type="text" maxlength="24" />
+            <button class="btn btn-primary" id="btn-join">加入</button>
+          </div>
+        </div>
+
+        <div id="lobby-config">
         <div class="form-grid">
           <div class="form-group">
             <label for="human-name" id="label-human-name">你的花名</label>
@@ -54,7 +73,9 @@
         <div id="cpu-config-list" class="cpu-config-grid"></div>
 
         <div class="lobby-footer">
+          <span class="lobby-hint" id="lobby-hint"></span>
           <button class="btn btn-primary btn-lg" id="btn-start-match">开始述职</button>
+        </div>
         </div>
       </section>
     </main>

@@ -405,7 +405,9 @@ class _InMemoryHTTPResult:
         self.body = io.BytesIO()
 
 
-def _invoke_handler(registry: GameRegistry, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+def _invoke_handler(
+    registry: GameRegistry, method: str, path: str, payload: dict | None = None, token: str | None = None
+) -> tuple[int, dict]:
     raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
     res = _InMemoryHTTPResult()
 
@@ -419,6 +421,8 @@ def _invoke_handler(registry: GameRegistry, method: str, path: str, payload: dic
     handler.server = srv  # type: ignore[assignment]
     handler.path = path
     handler.headers = {"Content-Length": str(len(raw))}  # type: ignore[assignment]
+    if token:
+        handler.headers["X-Seat-Token"] = token
     handler.rfile = io.BytesIO(raw)
     handler.wfile = res.body
 
@@ -436,75 +440,92 @@ def _invoke_handler(registry: GameRegistry, method: str, path: str, payload: dic
     return res.status, json.loads(res.body.getvalue().decode("utf-8"))
 
 
+class _FakeLoop:
+    def call_soon_threadsafe(self, fn, *args):
+        fn(*args)
+
+
+class _FakeQueue:
+    def __init__(self) -> None:
+        self.items: list[dict] = []
+
+    def put_nowait(self, item):
+        self.items.append(item)
+
+
+def _seated_game() -> tuple[GameRegistry, str, GameSession, _FakeQueue]:
+    """A registry with one game whose referee queue is captured instead of run."""
+    session = GameSession()
+    queue = _FakeQueue()
+    session.attach_loop(_FakeLoop(), queue)  # type: ignore[arg-type]
+    registry = GameRegistry()
+    return registry, registry.add_session(session), session, queue
+
+
+def _start_match(session: GameSession) -> dict:
+    """Create a match from the session's seats, publish it, and return the live state."""
+    state = engine.create_match(session.match_config("zh"), seed=42)
+    session.set_live_state(state)
+    session.publish(state, {"interactive": True}, commit=True)
+    return state
+
+
 class TestHTTPServerEndpoints(unittest.TestCase):
     def test_http_move_validation_rejection_double_submit_and_accept(self) -> None:
-        session = GameSession()
-        submitted: list[dict] = []
-
-        class _FakeLoop:
-            def call_soon_threadsafe(self, fn, *args):
-                fn(*args)
-
-        class _FakeQueue:
-            def put_nowait(self, item):
-                submitted.append(item)
-
-        session.attach_loop(_FakeLoop(), _FakeQueue())  # type: ignore[arg-type]
-
-        state = engine.create_match({"human_name": "老王", "cpus": engine.DEFAULT_CPUS}, seed=42)
+        registry, gid, session, queue = _seated_game()
+        host = session.host_token
+        state = engine.create_match(session.match_config("zh"), seed=42)
         state["current_player_idx"] = 0
         state["phase"] = "awaiting_move"
         state["players"][0]["hand"] = ["investigators", "the_urchin"]
         state["players"][1]["hand"] = ["the_boxer"]
         session.set_live_state(state)
         session.publish(state, {"interactive": True}, commit=True)
-        ver_before = session.get_view("human")["state_version"]
-        registry = GameRegistry()
-        gid = registry.add_session(session)
+        ver_before = session.get_view("p1")["state_version"]
         base = f"/api/games/{gid}"
 
-        # 0. GET /api/config returns static themes + catalog; GET /api/state omits them
+        # 0. GET /api/config returns static themes + catalog; GET state omits them
         code_cfg, cfg = _invoke_handler(registry, "GET", "/api/config")
         self.assertEqual(code_cfg, 200)
         self.assertEqual(cfg["default_theme"], "zh")
-        self.assertIn("zh", cfg["themes"])
         self.assertIn("catalog", cfg["themes"]["zh"])
 
-        code, view = _invoke_handler(registry, "GET", f"{base}/state")
+        code, view = _invoke_handler(registry, "GET", f"{base}/state", token=host)
         self.assertEqual(code, 200)
         self.assertEqual(view["state_version"], ver_before)
+        self.assertEqual(view["viewer_id"], "p1")
+        self.assertEqual(view["me"], {"player_id": "p1", "is_host": True})
         self.assertNotIn("themes", view)
-        self.assertNotIn("catalog", view)
+        self.assertTrue(all("token" not in s for s in view["seats"]))
 
         # 1. Illegal card -> 400, state_version unchanged
-        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "nonexistent", "mode": "sane"})
+        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "nonexistent", "mode": "sane"}, host)
         self.assertEqual(code, 400)
-        self.assertFalse(body["ok"])
-        self.assertEqual(session.get_view("human")["state_version"], ver_before)
+        self.assertEqual(session.get_view("p1")["state_version"], ver_before)
 
         # 2. Invalid guess -> 400
-        code, body = _invoke_handler(
-            registry, "POST", f"{base}/move", {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": "abc"}
+        code, _ = _invoke_handler(
+            registry, "POST", f"{base}/move",
+            {"card_id": "investigators", "mode": "sane", "target": "p2", "guess": "abc"}, host,
         )
         self.assertEqual(code, 400)
-        self.assertFalse(body["ok"])
 
-        # 3. Legal move -> 200 and queued
-        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"})
+        # 3. No token -> 403; legal move with token -> 200, queued with the token's player id
+        code, _ = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"})
+        self.assertEqual(code, 403)
+        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"}, host)
         self.assertEqual(code, 200)
-        self.assertTrue(body["ok"])
-        self.assertEqual(len(submitted), 1)
-        self.assertEqual(submitted[0]["type"], "human_move")
+        self.assertEqual(queue.items[-1]["type"], "human_move")
+        self.assertEqual(queue.items[-1]["player_id"], "p1")
 
         # 4. Double submit while pending -> 400
-        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"})
+        code, _ = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"}, host)
         self.assertEqual(code, 400)
-        self.assertFalse(body["ok"])
 
         # 5. Control events are routed to the game's queue
-        code, body = _invoke_handler(registry, "POST", f"{base}/next-round", {})
+        code, _ = _invoke_handler(registry, "POST", f"{base}/next-round", {}, host)
         self.assertEqual(code, 200)
-        self.assertEqual(submitted[-1]["type"], "next_round")
+        self.assertEqual(queue.items[-1]["type"], "next_round")
 
     def test_unknown_game_and_routes_return_404(self) -> None:
         registry = GameRegistry()
@@ -523,6 +544,163 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         self.assertEqual(code, 404)
         code, _ = _invoke_handler(registry, "GET", "/api/games/../state")
         self.assertEqual(code, 404)
+
+
+class TestSeatsAndJoining(unittest.TestCase):
+    def test_join_fills_open_seats_in_order_then_refuses(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        base = f"/api/games/{gid}"
+        host = session.host_token
+        for idx in (1, 3):
+            code, _ = _invoke_handler(registry, "POST", f"{base}/seats", {"index": idx, "kind": "open"}, host)
+            self.assertEqual(code, 200)
+
+        code, a = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小李"})
+        self.assertEqual((code, a["player_id"]), (200, "p2"))
+        code, b = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小张"})
+        self.assertEqual((code, b["player_id"]), (200, "p4"))
+        code, body = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小赵"})
+        self.assertEqual((code, body["code"]), (409, "seat_conflict"))
+
+        code, view = _invoke_handler(registry, "GET", f"{base}/state", token=a["token"])
+        self.assertEqual(view["me"], {"player_id": "p2", "is_host": False})
+        self.assertEqual([s["name"] for s in view["seats"]][1], "小李")
+        self.assertEqual(len({session.host_token, a["token"], b["token"]}), 3)
+
+    def test_only_the_host_controls_the_table(self) -> None:
+        registry, gid, session, queue = _seated_game()
+        base = f"/api/games/{gid}"
+        session.configure_seat(1, "open")
+        _, guest = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小李"})
+        for action, payload in (
+            ("seats", {"index": 2, "kind": "open"}),
+            ("new-game", {}),
+            ("next-round", {}),
+            ("lobby", {}),
+        ):
+            code, body = _invoke_handler(registry, "POST", f"{base}/{action}", payload, guest["token"])
+            self.assertEqual(code, 403, action)
+            code, _ = _invoke_handler(registry, "POST", f"{base}/{action}", payload, "forged-token")
+            self.assertEqual(code, 403, action)
+        self.assertEqual(queue.items, [])
+
+        code, _ = _invoke_handler(registry, "POST", f"{base}/new-game", {"theme": "zh"}, session.host_token)
+        self.assertEqual(code, 200)
+        cfg = queue.items[-1]["payload"]
+        self.assertEqual([(s["id"], s["is_human"]) for s in cfg["seats"]],
+                         [("p1", True), ("p2", True), ("p3", False), ("p4", False)])
+
+    def test_cannot_start_with_an_open_seat_or_change_seats_mid_match(self) -> None:
+        registry, gid, session, queue = _seated_game()
+        base = f"/api/games/{gid}"
+        host = session.host_token
+        session.configure_seat(2, "open")
+        code, body = _invoke_handler(registry, "POST", f"{base}/new-game", {}, host)
+        self.assertEqual(code, 409)
+        self.assertIn("3", body["error"])
+        self.assertEqual(queue.items, [])
+
+        session.configure_seat(2, "ai")
+        _start_match(session)
+        code, _ = _invoke_handler(registry, "POST", f"{base}/seats", {"index": 1, "kind": "open"}, host)
+        self.assertEqual(code, 409)
+        code, _ = _invoke_handler(registry, "POST", f"{base}/join", {"name": "late"})
+        self.assertEqual(code, 409)
+
+    def test_unseated_callers_get_only_a_join_view(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        base = f"/api/games/{gid}"
+        code, view = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertEqual((code, view["phase"], view["joinable"]), (200, "join", False))
+        session.configure_seat(1, "open")
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token="forged-token")
+        self.assertTrue(view["joinable"])
+
+        session.configure_seat(1, "ai")
+        _start_match(session)
+        _, view = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertEqual(view["phase"], "join")
+        self.assertTrue(view["match_running"])
+        for leaked in ("players", "your_hand", "legal_moves", "public_log", "presentation"):
+            self.assertNotIn(leaked, view)
+
+    def test_each_seat_sees_only_its_own_hand(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        base = f"/api/games/{gid}"
+        session.configure_seat(1, "open")
+        _, guest = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小李"})
+        state = _start_match(session)
+        for token, pid in ((session.host_token, "p1"), (guest["token"], "p2")):
+            _, view = _invoke_handler(registry, "GET", f"{base}/state", token=token)
+            self.assertEqual(view["viewer_id"], pid)
+            self.assertEqual([c["id"] for c in view["your_hand"]], engine.get_player(state, pid)["hand"])
+            self.assertTrue(all("hand" not in p for p in view["players"] if p["id"] != pid))
+
+    def test_seats_lock_once_a_start_is_accepted_until_the_lobby(self) -> None:
+        registry, gid, session, queue = _seated_game()
+        base = f"/api/games/{gid}"
+        host = session.host_token
+        session.configure_seat(1, "open")
+        _, guest = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小李"})
+
+        # Start accepted, referee hasn't published the match yet (the queue is captured).
+        code, _ = _invoke_handler(registry, "POST", f"{base}/new-game", {}, host)
+        self.assertEqual(code, 200)
+        code, _ = _invoke_handler(registry, "POST", f"{base}/seats", {"index": 1, "kind": "ai"}, host)
+        self.assertEqual(code, 409, "removing a friend the queued match still expects")
+        self.assertEqual(session.player_id_for_token(guest["token"]), "p2")
+        code, _ = _invoke_handler(registry, "POST", f"{base}/seats", {"index": 2, "kind": "open"}, host)
+        self.assertEqual(code, 409)
+        code, _ = _invoke_handler(registry, "POST", f"{base}/join", {"name": "late"})
+        self.assertEqual(code, 409)
+
+        # Restarting while locked is fine: the seats are unchanged.
+        code, _ = _invoke_handler(registry, "POST", f"{base}/new-game", {}, host)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(queue.items), 2)
+
+        # Back in the lobby, seats are editable again.
+        session.publish_lobby()
+        code, _ = _invoke_handler(registry, "POST", f"{base}/seats", {"index": 1, "kind": "ai"}, host)
+        self.assertEqual(code, 200)
+
+    def test_seated_player_outside_the_running_match_gets_the_join_screen(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        base = f"/api/games/{gid}"
+        _start_match(session)  # p1 human, p2-p4 AI
+        session.seats[1].update(kind="human", token="tok-outside")  # simulate a seat the match doesn't know
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token="tok-outside")
+        self.assertEqual(view["phase"], "join")
+        self.assertTrue(view["match_running"])
+        self.assertNotIn("players", view)
+
+    def test_seat_index_must_be_a_real_integer(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        for bad in (True, False, "1", 1.0, None, 4, -1):
+            code, _ = _invoke_handler(
+                registry, "POST", f"/api/games/{gid}/seats", {"index": bad, "kind": "open"}, session.host_token
+            )
+            self.assertEqual(code, 409, repr(bad))
+        self.assertEqual([s["kind"] for s in session.public_seats()], ["human", "ai", "ai", "ai"])
+
+    def test_fallback_names_come_from_the_theme(self) -> None:
+        import themes
+
+        session = GameSession()
+        session.configure_seat(3, "open")
+        _token, pid = session.join("   ")
+        self.assertEqual(pid, "p4")
+        self.assertEqual(session.public_seats()[3]["name"], themes.t("zh", "default_player_name", n=4))
+
+    def test_removing_a_friend_revokes_their_token(self) -> None:
+        registry, gid, session, _q = _seated_game()
+        base = f"/api/games/{gid}"
+        session.configure_seat(1, "open")
+        _, guest = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小李"})
+        session.configure_seat(1, "ai")
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token=guest["token"])
+        self.assertEqual(view["phase"], "join")
+        self.assertEqual(session.public_seats()[1]["name"], "张阿姨")
 
 
 if __name__ == "__main__":

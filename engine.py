@@ -123,48 +123,54 @@ def build_deck(rng: random.Random, theme_id: str | None = None) -> tuple[list[st
     return cards, set_aside
 
 
+SEAT_COUNT = 4  # The RL observation encoder is built for exactly four seats.
+
+
+def _new_player(pid: str, name: str, is_human: bool, model: str) -> dict[str, Any]:
+    return {
+        "id": pid,
+        "name": name,
+        "is_human": is_human,
+        "model": model,
+        "sane_tokens": 0,
+        "insane_tokens": 0,
+        "hand": [],
+        "discards": [],
+        "active": True,
+        "protected": False,
+        "elimination_immune": False,
+        "private_notes": [],
+    }
+
+
 def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, Any]:
+    """Create a match.
+
+    `config["seats"]` (online play): exactly SEAT_COUNT entries of {id, name, is_human, model}, in turn
+    order. Without it: the single-player layout, one human ("human") plus `config["cpus"]`.
+    """
     tid = themes.normalize_theme(config.get("theme"))
     theme_meta = themes.load_theme(tid)["meta"]
     default_human = theme_meta["default_human_name"]
     default_cpus = theme_meta["default_cpus"]
 
-    human_name = (config.get("human_name") or default_human).strip() or default_human
-    cpus_cfg = config.get("cpus") or default_cpus
-    players: list[dict[str, Any]] = [
-        {
-            "id": "human",
-            "name": human_name,
-            "is_human": True,
-            "model": "human",
-            "sane_tokens": 0,
-            "insane_tokens": 0,
-            "hand": [],
-            "discards": [],
-            "active": True,
-            "protected": False,
-            "elimination_immune": False,
-            "private_notes": [],
-        }
-    ]
-    for i, c in enumerate(cpus_cfg[:3], start=1):
-        cid = c.get("id") or f"cpu-{i}"
-        players.append(
-            {
-                "id": cid,
-                "name": (c.get("name") or f"CPU {i}").strip(),
-                "is_human": False,
-                "model": c.get("model") or "nn_easy",
-                "sane_tokens": 0,
-                "insane_tokens": 0,
-                "hand": [],
-                "discards": [],
-                "active": True,
-                "protected": False,
-                "elimination_immune": False,
-                "private_notes": [],
-            }
-        )
+    seats_cfg = config.get("seats")
+    players: list[dict[str, Any]] = []
+    if seats_cfg:
+        if len(seats_cfg) != SEAT_COUNT:
+            raise ValueError(f"A match needs exactly {SEAT_COUNT} seats, got {len(seats_cfg)}.")
+        if len({s["id"] for s in seats_cfg}) != SEAT_COUNT:
+            raise ValueError("Seat ids must be unique.")
+        for s in seats_cfg:
+            is_human = bool(s.get("is_human"))
+            model = "human" if is_human else (s.get("model") or "nn_easy")
+            players.append(_new_player(s["id"], (s.get("name") or s["id"]).strip() or s["id"], is_human, model))
+    else:
+        human_name = (config.get("human_name") or default_human).strip() or default_human
+        players.append(_new_player("human", human_name, True, "human"))
+        for i, c in enumerate((config.get("cpus") or default_cpus)[:3], start=1):
+            name = (c.get("name") or f"CPU {i}").strip()
+            players.append(_new_player(c.get("id") or f"cpu-{i}", name, False, c.get("model") or "nn_easy"))
 
     state: dict[str, Any] = {
         "match_id": f"match_{int(time.time())}_{random.randint(1000, 9999)}",
