@@ -315,26 +315,47 @@ function animateCardFlight(fromEl, toEl, cardInfo = null, hideTargetDuringFlight
   }
 }
 
+// Seats are laid out relative to the viewer: you at the bottom ("self"), then the other players
+// clockwise in turn order (left, top, right).
+const OTHER_SEAT_POSITIONS = ["left", "top", "right"];
+
+function viewerIdOf(state = currentState) {
+  return (state && state.viewer_id) || "human";
+}
+
+function seatPosition(playerId, state = currentState) {
+  const players = (state && state.players) || [];
+  const idx = players.findIndex((p) => p.id === playerId);
+  if (idx < 0) return null;
+  const me = Math.max(0, players.findIndex((p) => p.id === viewerIdOf(state)));
+  const rel = (idx - me + players.length) % players.length;
+  return rel === 0 ? "self" : OTHER_SEAT_POSITIONS[rel - 1] || null;
+}
+
+function isViewer(playerId, state = currentState) {
+  return playerId === viewerIdOf(state);
+}
+
 function getSeatElement(playerId) {
-  if (playerId === "human") return document.getElementById("human-area");
-  return document.getElementById(`seat-${playerId}`);
+  if (isViewer(playerId)) return document.getElementById("human-area");
+  return document.getElementById(`seat-${seatPosition(playerId)}`);
 }
 
 function getPlayerHandAnchor(playerId) {
-  if (playerId === "human") {
+  if (isViewer(playerId)) {
     return document.getElementById("human-hand") || document.getElementById("human-area");
   }
-  const seat = document.getElementById(`seat-${playerId}`);
+  const seat = document.getElementById(`seat-${seatPosition(playerId)}`);
   return (seat && seat.querySelector(".opp-cards-fan")) || seat;
 }
 
 function getPlayerHandCardSlot(playerId) {
-  if (playerId === "human") {
+  if (isViewer(playerId)) {
     const handCards = document.querySelectorAll("#human-hand .game-card");
     if (handCards.length) return { el: handCards[handCards.length - 1], isCardSlot: true };
-    return { el: getPlayerHandAnchor("human"), isCardSlot: false };
+    return { el: getPlayerHandAnchor(playerId), isCardSlot: false };
   }
-  const seat = document.getElementById(`seat-${playerId}`);
+  const seat = document.getElementById(`seat-${seatPosition(playerId)}`);
   const backs = seat ? seat.querySelectorAll(".mini-card-back") : [];
   if (backs.length) return { el: backs[backs.length - 1], isCardSlot: true };
   return { el: getPlayerHandAnchor(playerId), isCardSlot: false };
@@ -380,7 +401,7 @@ function triggerStateAnimations(prev, next) {
     const isFromDeck = sanityCheckId === p.id || deckToDiscardTarget === p.id;
 
     if (addedCount > 0) {
-      const laneEl = document.getElementById(`discard-lane-${p.id}`) || centerMat;
+      const laneEl = document.getElementById(`discard-lane-${seatPosition(p.id, next)}`) || centerMat;
       const discardCards = laneEl ? laneEl.querySelectorAll(".table-discard-card") : [];
       const originEl = isFromDeck ? deckEl : getPlayerHandAnchor(p.id);
       for (let i = 0; i < addedCount; i++) {
@@ -415,10 +436,10 @@ function renderOpponents(
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
   const revealAll = !hideResultOverlay && (state.phase === "round_over" || state.phase === "match_over");
 
-  for (const cpuId of ["cpu-1", "cpu-2", "cpu-3"]) {
-    const slot = document.getElementById(`seat-${cpuId}`);
+  for (const pos of OTHER_SEAT_POSITIONS) {
+    const slot = document.getElementById(`seat-${pos}`);
     if (!slot) continue;
-    const p = (state.players || []).find((x) => x.id === cpuId);
+    const p = (state.players || []).find((x) => seatPosition(x.id, state) === pos);
     if (!p) {
       slot.innerHTML = "";
       continue;
@@ -527,7 +548,7 @@ function renderCenterDiscards(state, prev, activeActorId = null) {
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
 
   for (const p of state.players || []) {
-    const zone = document.getElementById(`discard-lane-${p.id}`);
+    const zone = document.getElementById(`discard-lane-${seatPosition(p.id, state)}`);
     if (!zone) continue;
 
     const old = prevMap[p.id];
@@ -919,13 +940,14 @@ function renderHumanArea(
   activeActorId = null,
   interactiveNow = false
 ) {
-  const human = (state.players || []).find((p) => p.is_human);
+  const myId = viewerIdOf(state);
+  const human = (state.players || []).find((p) => p.id === myId);
   if (!human) return;
 
   const humanAreaEl = document.getElementById("human-area");
-  const isHumanSanity = sanityCheckId === "human";
-  const isHumanTargeted = targetHighlightId === "human";
-  const isHumanCurrent = activeActorId ? activeActorId === "human" : Boolean(human.is_current_turn);
+  const isHumanSanity = sanityCheckId === myId;
+  const isHumanTargeted = targetHighlightId === myId;
+  const isHumanCurrent = activeActorId ? activeActorId === myId : Boolean(human.is_current_turn);
   const isHumanSelfTargeted = isHumanTargeted && isHumanCurrent;
   const isHumanActiveTurn = Boolean(
     isHumanCurrent &&
@@ -958,7 +980,7 @@ function renderHumanArea(
       ribbon.remove();
     }
 
-    const dlg = seatDialogs && seatDialogs["human"];
+    const dlg = seatDialogs && seatDialogs[myId];
     let dlgEl = humanAreaEl.querySelector(".dialog-bubble");
     if (dlg) {
       if (!dlgEl) {
@@ -974,7 +996,7 @@ function renderHumanArea(
 
   const meta = document.getElementById("human-meta");
   const badges = [];
-  if (targetHighlightId === "human") badges.push(`<span class="badge badge-targeted">${escapeHtml(ui("badge_targeted"))}</span>`);
+  if (targetHighlightId === myId) badges.push(`<span class="badge badge-targeted">${escapeHtml(ui("badge_targeted"))}</span>`);
   badges.push(renderStatusChip(human));
   if (human.protected) badges.push(`<span class="badge badge-protected">${escapeHtml(ui("badge_protected"))}</span>`);
   if (human.elimination_immune) badges.push(`<span class="badge badge-immune">${escapeHtml(ui("badge_immune"))}</span>`);
@@ -1125,7 +1147,7 @@ function renderActionControls(state, interactiveNow = false) {
     const btns = validTargets
       .map((tid) => {
         const p = state.players.find((x) => x.id === tid);
-        const label = p ? (p.is_human ? `${p.name} ${ui("you_tag")}` : p.name) : tid;
+        const label = p ? (isViewer(p.id, state) ? `${p.name} ${ui("you_tag")}` : p.name) : tid;
         return `<button class="choice-btn ${selectedTarget === tid ? "active" : ""}" data-target="${tid}">${escapeHtml(label)}</button>`;
       })
       .join("");

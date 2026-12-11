@@ -42,13 +42,13 @@ def _human_waiting(session: GameSession) -> bool:
 def _wait_settled(session: GameSession, quiet_s: float = 0.2, timeout_s: float = 5.0) -> None:
     """Wait until the session stops publishing (trailing animation beats follow each commit)."""
     deadline = time.monotonic() + timeout_s
-    last = session.get_view()["state_version"]
+    last = session.get_view("human")["state_version"]
     quiet_since = time.monotonic()
     while time.monotonic() - quiet_since < quiet_s:
         if time.monotonic() > deadline:
             raise AssertionError("Session never settled")
         time.sleep(0.02)
-        cur = session.get_view()["state_version"]
+        cur = session.get_view("human")["state_version"]
         if cur != last:
             last, quiet_since = cur, time.monotonic()
 
@@ -124,7 +124,7 @@ class TestGameRegistryConcurrentGames(unittest.TestCase):
         sa.submit({"type": "new_game", "payload": {"human_name": "Alice"}})
         _wait_for(lambda: _human_waiting(sa))
         # Game B was never started.
-        self.assertEqual(sb.get_view()["phase"], "lobby")
+        self.assertEqual(sb.get_view("human")["phase"], "lobby")
         self.assertIsNone(sb.committed_state)
 
         sb.submit({"type": "new_game", "payload": {"human_name": "Bob"}})
@@ -135,19 +135,19 @@ class TestGameRegistryConcurrentGames(unittest.TestCase):
         # A move in A advances A only.
         _wait_settled(sa)
         _wait_settled(sb)
-        b_version = sb.get_view()["state_version"]
+        b_version = sb.get_view("human")["state_version"]
         b_state = copy.deepcopy(sb.committed_state)
         a_turn = sa.committed_state["turn_number"]
         move = rr.build_fallback_move(sa.committed_state, "human")
-        ok, err = sa.validate_human_move(move)
+        ok, err = sa.validate_human_move(move, "human")
         self.assertTrue(ok, err)
-        sa.submit({"type": "human_move", "payload": move})
+        sa.submit({"type": "human_move", "player_id": "human", "payload": move})
         _wait_for(
             lambda: sa.committed_state["turn_number"] > a_turn
             and (_human_waiting(sa) or sa.committed_state["phase"] in ("round_over", "match_over"))
         )
         _wait_settled(sa)
-        self.assertEqual(sb.get_view()["state_version"], b_version)
+        self.assertEqual(sb.get_view("human")["state_version"], b_version)
         self.assertEqual(sb.committed_state, b_state)
 
     def test_crashed_referee_removes_game(self) -> None:

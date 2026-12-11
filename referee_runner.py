@@ -253,17 +253,16 @@ class RefereeController:
             "match_over",
         ):
             cur = state["players"][state["current_player_idx"]]
-            is_end = state["phase"] in ("round_over", "match_over")
-            self._publish_beat(
-                state,
-                {
-                    "interactive": bool(cur["is_human"]) and not is_end,
+            if state["phase"] in ("round_over", "match_over"):
+                pres: dict[str, Any] = {
+                    "interactive": False,
                     "hide_result_overlay": False,
-                    "active_actor_id": cur["id"] if not is_end else None,
-                    "turn_ribbon": themes.t(self.theme_id, "beat_ribbon_your_turn") if (cur["is_human"] and not is_end) else None,
-                },
-                commit=True,
-            )
+                    "active_actor_id": None,
+                    "turn_ribbon": None,
+                }
+            else:
+                pres = presentation.input_beat_pres(self.theme_id, cur)
+            self._publish_beat(state, pres, commit=True)
 
         return resp
 
@@ -302,16 +301,20 @@ class RefereeController:
             return await self.drive_cpu_turns()
 
         if etype == "human_move":
+            player_id = event.get("player_id")
+            if not player_id:
+                self.log("[Referee] Dropping human_move without a player_id.")
+                return {"ok": False, "error": "human_move requires a player_id"}
             try:
                 if self.state is None:
-                    self.session.publish_error("No active match")
+                    self.session.publish_error("No active match", player_id)
                     return {"ok": False, "error": "No active match"}
                 state = self.state
-                res = await self._apply_move_paced(state, "human", payload)
+                res = await self._apply_move_paced(state, player_id, payload)
                 if not res.get("ok"):
                     err = res.get("error", "Illegal move")
-                    self.log(f"[Referee] Rejected human_move: {err}")
-                    self.session.publish_error(err)
+                    self.log(f"[Referee] Rejected human_move from {player_id}: {err}")
+                    self.session.publish_error(err, player_id)
                     return res
             finally:
                 self.session.clear_human_move_pending()
@@ -394,7 +397,10 @@ class RefereeController:
                         self.log(f"[Referee] Ignoring '{etype}' while turn sequence is already running.")
                         if etype == "human_move":
                             # The HTTP layer already answered 200; tell the UI so it re-enables its controls.
-                            self.session.publish_error("Opponents are still acting; please wait for your turn.")
+                            self.session.publish_error(
+                                "Opponents are still acting; please wait for your turn.",
+                                event.get("player_id"),
+                            )
                         continue
                     self._drive_task = asyncio.create_task(self._run_event_safe(event))
         finally:

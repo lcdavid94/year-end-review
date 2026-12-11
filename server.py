@@ -26,6 +26,10 @@ from game_registry import GAME_ID_RE, GameRegistry, RegistryFullError
 ROOT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = ROOT_DIR / "static"
 
+# Every request currently acts as the single local human seat. Step 2 of online play replaces this with
+# the player id bound to the caller's seat token; nothing else should assume a player id.
+LOCAL_PLAYER_ID = "human"
+
 _EVENT_ROUTES = {
     "new-game": "new_game",
     "next-round": "next_round",
@@ -64,6 +68,13 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
         # Keep server stdout clean
         pass
 
+    def end_headers(self) -> None:
+        # Static files: always revalidate (cheap 304 when unchanged) so a browser never pairs a cached
+        # index.html with a newer app.js after an update. API responses set their own no-store.
+        if not self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -97,7 +108,11 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
             if session is None:
                 self._send_game_not_found()
                 return
-            self._send_json(session.get_view())
+            view = session.get_view(LOCAL_PLAYER_ID)
+            if view is None:
+                self._send_json({"ok": False, "error": "You have no seat in this game."}, HTTPStatus.FORBIDDEN)
+                return
+            self._send_json(view)
             return
         if route.startswith("/api/"):
             self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -134,11 +149,11 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                 return
 
             if action == "move":
-                ok, err = session.validate_human_move(body)
+                ok, err = session.validate_human_move(body, LOCAL_PLAYER_ID)
                 if not ok:
                     self._send_json({"ok": False, "error": err}, HTTPStatus.BAD_REQUEST)
                     return
-                session.submit({"type": "human_move", "payload": body})
+                session.submit({"type": "human_move", "player_id": LOCAL_PLAYER_ID, "payload": body})
             else:
                 session.submit({"type": _EVENT_ROUTES[action], "payload": body})
             self._send_json({"ok": True})

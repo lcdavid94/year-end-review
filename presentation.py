@@ -7,7 +7,10 @@ Converts (pre_state, post_state, engine_events) into a list of paced visual beat
 
 Guarantees:
 - Zero rule logic: only projects cosmetic previews from structured engine events.
-- Strict privacy: never leaks hidden CPU cards in speech bubbles or intermediate views.
+- Strict privacy: never leaks hidden cards in speech bubbles or intermediate views.
+- Viewer-aware: a beat's shared fields are what a bystander may see; anything only one player may see
+  (a peeked card, "your turn") lives under `by_viewer[player_id]` and is merged in by `resolve_for_viewer`
+  when that player's view is built. Never put private data in the shared fields.
 - All text comes from themes/zh.json (no hardcoded UI strings).
 """
 
@@ -27,6 +30,33 @@ def _card_bubble(card_id: str, tid: str, suffix: str = "") -> dict[str, str]:
         return {"kind": kind, "text": f"🃏 {c['value']}: {c['name']} ({suffix})"}
     tag = themes.load_theme(tid)["ui"]["type_other_world" if c["is_insane"] else "type_arkham"]
     return {"kind": kind, "text": f"🃏 {c['value']}: {c['name']} ({tag})"}
+
+
+Dialogs = dict[str, dict[str, str]]
+
+
+def resolve_for_viewer(pres: dict[str, Any] | None, viewer_id: str) -> dict[str, Any] | None:
+    """Collapse a beat's presentation into what `viewer_id` may see."""
+    if pres is None:
+        return None
+    out = {k: v for k, v in pres.items() if k != "by_viewer"}
+    out.update((pres.get("by_viewer") or {}).get(viewer_id) or {})
+    return out
+
+
+def input_beat_pres(tid: str, player: dict[str, Any]) -> dict[str, Any]:
+    """Beat that waits for `player` to act. The UI also gates input on the viewer's own is_your_turn,
+    so `interactive` is safe to share; only the acting player gets the "your turn" ribbon."""
+    pid = player["id"]
+    pres: dict[str, Any] = {
+        "interactive": bool(player["is_human"]),
+        "hide_result_overlay": False,
+        "active_actor_id": pid,
+        "turn_ribbon": themes.t(tid, "beat_ribbon_active"),
+    }
+    if player["is_human"]:
+        pres["by_viewer"] = {pid: {"turn_ribbon": themes.t(tid, "beat_ribbon_your_turn")}}
+    return pres
 
 
 def _build_ask_dialogs(
@@ -58,7 +88,8 @@ def _build_ask_dialogs(
 def _build_resolution_dialogs(
     tid: str,
     events: list[dict[str, Any]],
-) -> dict[str, dict[str, str]] | None:
+) -> tuple[Dialogs | None, dict[str, Dialogs]]:
+    """Return (dialogs every bystander sees, {player_id: dialogs that player sees instead})."""
     immune_ids = {e["player_id"] for e in events if e["event"] == "immune_saved"}
 
     # Card 1: Guess
@@ -66,47 +97,47 @@ def _build_resolution_dialogs(
     if guess_ev:
         target_id = guess_ev["target"]
         if target_id in immune_ids:
-            return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}
+            return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}, {}
         if guess_ev["hit"]:
-            return {target_id: {"kind": "yes", "text": themes.t(tid, "bubble_hit")}}
-        return {target_id: {"kind": "no", "text": themes.t(tid, "bubble_miss")}}
+            return {target_id: {"kind": "yes", "text": themes.t(tid, "bubble_hit")}}, {}
+        return {target_id: {"kind": "no", "text": themes.t(tid, "bubble_miss")}}, {}
 
-    # Card 2: Peek (strict privacy: ONLY show actual card if human is the actor!)
+    # Card 2: Peek (strict privacy: ONLY the peeking player sees the actual card)
     peek_ev = next((e for e in events if e["event"] == "peek"), None)
     if peek_ev:
-        if peek_ev["actor"] == "human":
-            return {peek_ev["target"]: _card_bubble(peek_ev["card_id"], tid)}
-        return {peek_ev["target"]: {"kind": "secret", "text": themes.t(tid, "bubble_peeked")}}
+        target_id = peek_ev["target"]
+        shared = {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_peeked")}}
+        return shared, {peek_ev["actor"]: {target_id: _card_bubble(peek_ev["card_id"], tid)}}
 
-    # Card 3: Compare (strict privacy: show opponent card if human participated, or loser's revealed card!)
+    # Card 3: Compare (strict privacy: each participant sees the other's card; bystanders only see the
+    # loser's card, and only if the loser was actually eliminated (not immune-saved!))
     cmp_ev = next((e for e in events if e["event"] == "compare"), None)
     if cmp_ev:
         actor_id = cmp_ev["actor"]
         target_id = cmp_ev["target"]
         loser = cmp_ev["loser"]
-        if actor_id == "human":
-            return {target_id: _card_bubble(cmp_ev["target_card"], tid)}
-        if target_id == "human":
-            return {actor_id: _card_bubble(cmp_ev["actor_card"], tid)}
-        # CPU vs CPU: only reveal the loser's card if they were actually eliminated (not immune-saved!)
+        private = {
+            actor_id: {target_id: _card_bubble(cmp_ev["target_card"], tid)},
+            target_id: {actor_id: _card_bubble(cmp_ev["actor_card"], tid)},
+        }
         out_label = themes.load_theme(tid)["ui"]["badge_out"]
         if loser and loser not in immune_ids:
             loser_card = cmp_ev["target_card"] if loser == target_id else cmp_ev["actor_card"]
-            return {loser: _card_bubble(loser_card, tid, suffix=out_label)}
+            return {loser: _card_bubble(loser_card, tid, suffix=out_label)}, private
         if loser and loser in immune_ids:
-            return {loser: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}
-        return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_tie")}}
+            return {loser: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}, private
+        return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_tie")}}, private
 
     # Card 3 (Insane Deep One): eliminates a Sane target outright, no cards revealed in the bubble.
     play_ev = next((e for e in events if e["event"] == "card_played"), None)
     if play_ev and play_ev["card_id"] == "deep_one" and play_ev["mode"] == "insane" and play_ev["target_id"]:
         target_id = play_ev["target_id"]
         if target_id in immune_ids:
-            return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}
+            return {target_id: {"kind": "secret", "text": themes.t(tid, "bubble_immune")}}, {}
         if any(e["event"] == "eliminated" and e["player_id"] == target_id for e in events):
-            return {target_id: {"kind": "yes", "text": themes.t(tid, "bubble_deep_one_out")}}
+            return {target_id: {"kind": "yes", "text": themes.t(tid, "bubble_deep_one_out")}}, {}
 
-    return None
+    return None, {}
 
 
 def project_turn_start_beats(
@@ -151,19 +182,7 @@ def project_turn_start_beats(
     if rlyeh_ev:
         pid = rlyeh_ev["player_id"]
         p = engine.get_player(post_state, pid)
-        beats.append(
-            (
-                post_state,
-                {
-                    "interactive": bool(p["is_human"]),
-                    "hide_result_overlay": False,
-                    "active_actor_id": pid,
-                    "turn_ribbon": themes.t(tid, "beat_ribbon_your_turn" if p["is_human"] else "beat_ribbon_active"),
-                },
-                0.0,
-                True,
-            )
-        )
+        beats.append((post_state, input_beat_pres(tid, p), 0.0, True))
         return beats
 
     # 3. Sanity check warning + card-by-card flips + result
@@ -271,19 +290,7 @@ def project_turn_start_beats(
         pid = draw_ev["player_id"]
         p = engine.get_player(post_state, pid)
         if p["is_human"]:
-            beats.append(
-                (
-                    post_state,
-                    {
-                        "interactive": True,
-                        "hide_result_overlay": False,
-                        "active_actor_id": pid,
-                        "turn_ribbon": themes.t(tid, "beat_ribbon_your_turn"),
-                    },
-                    0.0,
-                    True,
-                )
-            )
+            beats.append((post_state, input_beat_pres(tid, p), 0.0, True))
         else:
             draw_preview = copy.deepcopy(post_state)
             draw_preview["status_banner"] = themes.t(tid, "beat_draw", name=p["name"])
@@ -382,7 +389,7 @@ def project_move_beats(
 
     # Beat 3: Resolution beat (with structured animation triggers & privacy-filtered dialogs)
     had_elim = any(e["event"] == "eliminated" for e in events)
-    res_dialogs = _build_resolution_dialogs(tid, events)
+    res_dialogs, private_dialogs = _build_resolution_dialogs(tid, events)
     swap_ev = next((e for e in events if e["event"] == "swap"), None)
     d2d_ev = next((e for e in events if e["event"] == "deck_to_discard"), None)
     fd_ev = next((e for e in events if e["event"] == "forced_discard"), None)
@@ -395,42 +402,26 @@ def project_move_beats(
             p_cur["sane_tokens"] = p_pre["sane_tokens"]
             p_cur["insane_tokens"] = p_pre["insane_tokens"]
 
-    beats.append(
-        (
-            res_preview,
-            {
-                "interactive": False,
-                "hide_result_overlay": True,
-                "active_actor_id": actor_id,
-                "target_highlight_id": target_id,
-                "turn_ribbon": themes.t(tid, "beat_ribbon_active"),
-                "seat_dialogs": res_dialogs,
-                "swap_pair": [swap_ev["a"], swap_ev["b"]] if swap_ev else None,
-                "deck_to_discard_target": d2d_ev["target"] if d2d_ev else None,
-                "forced_redraw_target": redraw_ev["target"] if (fd_ev and redraw_ev) else None,
-                "redraw_from_aside": bool(redraw_ev and redraw_ev["source"] == "aside"),
-            },
-            2.6 if had_elim else 1.8,
-            False,
-        )
-    )
+    res_pres: dict[str, Any] = {
+        "interactive": False,
+        "hide_result_overlay": True,
+        "active_actor_id": actor_id,
+        "target_highlight_id": target_id,
+        "turn_ribbon": themes.t(tid, "beat_ribbon_active"),
+        "seat_dialogs": res_dialogs,
+        "swap_pair": [swap_ev["a"], swap_ev["b"]] if swap_ev else None,
+        "deck_to_discard_target": d2d_ev["target"] if d2d_ev else None,
+        "forced_redraw_target": redraw_ev["target"] if (fd_ev and redraw_ev) else None,
+        "redraw_from_aside": bool(redraw_ev and redraw_ev["source"] == "aside"),
+    }
+    if private_dialogs:
+        res_pres["by_viewer"] = {pid: {"seat_dialogs": d} for pid, d in private_dialogs.items()}
+    beats.append((res_preview, res_pres, 2.6 if had_elim else 1.8, False))
 
     if is_end:
         beats.append((post_state, {"interactive": False, "hide_result_overlay": False}, 0.0, True))
     elif post_state["phase"] in ("awaiting_move", "awaiting_tillinghast_redistribute"):
         cur = post_state["players"][post_state["current_player_idx"]]
-        beats.append(
-            (
-                post_state,
-                {
-                    "interactive": bool(cur["is_human"]),
-                    "hide_result_overlay": False,
-                    "active_actor_id": cur["id"],
-                    "turn_ribbon": themes.t(tid, "beat_ribbon_your_turn" if cur["is_human"] else "beat_ribbon_active"),
-                },
-                0.0,
-                True,
-            )
-        )
+        beats.append((post_state, input_beat_pres(tid, cur), 0.0, True))
 
     return beats

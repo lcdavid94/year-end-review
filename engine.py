@@ -230,6 +230,30 @@ def start_new_round(state: dict[str, Any], seed: int | None = None) -> None:
     )
 
 
+def set_actor_banner(state: dict[str, Any], player: dict[str, Any], self_key: str, others_key: str) -> None:
+    """Set a banner that reads differently for the acting player ("your turn") than for everyone else.
+
+    `status_banner` holds the third-person text everyone sees; `status_banner_self` pairs the actor's
+    second-person text with it. build_player_view only uses the self text while that pairing is current,
+    so any later plain `status_banner` assignment implicitly retires it.
+    """
+    tid = state_theme(state)
+    others_text = themes.t(tid, others_key, name=player["name"])
+    state["status_banner"] = others_text
+    state["status_banner_self"] = {
+        "player_id": player["id"],
+        "text": themes.t(tid, self_key),
+        "others_text": others_text,
+    }
+
+
+def viewer_status_banner(state: dict[str, Any], viewer_id: str) -> str:
+    own = state.get("status_banner_self")
+    if own and own["player_id"] == viewer_id and own["others_text"] == state["status_banner"]:
+        return own["text"]
+    return state["status_banner"]
+
+
 def _emit(events: list[dict[str, Any]] | None, kind: str, **fields: Any) -> None:
     if events is not None:
         events.append({"event": kind, **fields})
@@ -541,11 +565,7 @@ def _run_sanity_check_and_draw(
     player["hand"].append(drawn)
     _emit(events, "card_drawn", player_id=player["id"], source="deck", card_id=drawn)
     state["phase"] = "awaiting_move"
-    state["status_banner"] = (
-        themes.t(tid, "your_turn_banner")
-        if player["is_human"]
-        else themes.t(tid, "cpu_thinking_banner", name=player["name"])
-    )
+    set_actor_banner(state, player, "your_turn_banner", "cpu_thinking_banner")
     return {
         "ok": True,
         "player_id": player["id"],
@@ -998,11 +1018,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     actor=player["id"],
                 )
                 state["phase"] = "awaiting_move"
-                state["status_banner"] = (
-                    themes.t(tid, "nightgaunt_extra_human_banner")
-                    if player["is_human"]
-                    else themes.t(tid, "nightgaunt_extra_cpu_banner", name=player["name"])
-                )
+                set_actor_banner(state, player, "nightgaunt_extra_human_banner", "nightgaunt_extra_cpu_banner")
                 return {"ok": True, "phase": state["phase"], "extra_turn": True, "events": events}
 
     # --- 3: 绩效面谈 / 卷王 ---
@@ -1135,11 +1151,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                 cards=stowaway_refs,
             )
             state["phase"] = "awaiting_move"
-            state["status_banner"] = (
-                themes.t(tid, "stowaway_human_banner")
-                if player["is_human"]
-                else themes.t(tid, "stowaway_cpu_banner", name=player["name"])
-            )
+            set_actor_banner(state, player, "stowaway_human_banner", "stowaway_cpu_banner")
             return {"ok": True, "phase": state["phase"], "extra_turn": True, "events": events}
         else:
             discarded = target["hand"].pop()
@@ -1217,11 +1229,7 @@ def apply_move(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> d
                     actor=player["id"],
                 )
                 state["phase"] = "awaiting_tillinghast_redistribute"
-                state["status_banner"] = (
-                    themes.t(tid, "tillinghast_human_banner")
-                    if player["is_human"]
-                    else themes.t(tid, "tillinghast_cpu_banner", name=player["name"])
-                )
+                set_actor_banner(state, player, "tillinghast_human_banner", "tillinghast_cpu_banner")
                 return {"ok": True, "phase": state["phase"], "needs_followup": True, "events": events}
         else:
             if target is None:
@@ -1376,7 +1384,7 @@ def build_player_view(state: dict[str, Any], viewer_id: str) -> dict[str, Any]:
         "round": state["round"],
         "turn_number": state["turn_number"],
         "phase": state["phase"],
-        "status_banner": state["status_banner"],
+        "status_banner": viewer_status_banner(state, viewer_id),
         "current_player_id": current_player["id"],
         "current_player_name": current_player["name"],
         "is_your_turn": is_my_turn,

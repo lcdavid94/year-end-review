@@ -22,7 +22,7 @@ def _run(coro):
 class TestGameSession(unittest.TestCase):
     def test_version_is_monotonic_and_views_are_immutable_snapshots(self) -> None:
         session = GameSession()
-        v1 = session.get_view()
+        v1 = session.get_view("human")
         self.assertEqual(v1["phase"], "lobby")
         self.assertEqual(v1["state_version"], 1)
 
@@ -54,13 +54,13 @@ class TestGameSession(unittest.TestCase):
         session.publish(preview, {"interactive": False}, commit=False)
 
         # Validation must still validate against committed_state (the_urchin is legal, the_fed is NOT)
-        ok_bad, _ = session.validate_human_move({"card_id": "the_fed", "mode": "sane", "target": "cpu-1"})
+        ok_bad, _ = session.validate_human_move({"card_id": "the_fed", "mode": "sane", "target": "cpu-1"}, "human")
         self.assertFalse(ok_bad)
-        ok_good, err = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"})
+        ok_good, err = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"}, "human")
         self.assertTrue(ok_good, f"Expected legal move against committed_state, got {err}")
 
         # Double-submit while pending must be rejected
-        ok_dup, err_dup = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"})
+        ok_dup, err_dup = session.validate_human_move({"card_id": "the_urchin", "mode": "sane"}, "human")
         self.assertFalse(ok_dup)
         self.assertIn("already", (err_dup or "").lower())
 
@@ -104,7 +104,7 @@ class TestRefereeRunner(unittest.TestCase):
 
         self.assertEqual(len(spawned), 3)
         self.assertEqual(resp["awaiting"], "human")
-        hv = ctrl.session.get_view()
+        hv = ctrl.session.get_view("human")
         self.assertEqual(hv["round"], 1)
         for p in hv["players"]:
             if p["id"] != "human" and hv["phase"] not in ("round_over", "match_over"):
@@ -129,7 +129,7 @@ class TestRefereeRunner(unittest.TestCase):
             )
         )
 
-        hv = ctrl.session.get_view()
+        hv = ctrl.session.get_view("human")
         if hv["phase"] == "awaiting_move" and hv["is_your_turn"]:
             legal = hv["legal_moves"][0]
             human_move = {
@@ -138,7 +138,7 @@ class TestRefereeRunner(unittest.TestCase):
                 "target": legal["valid_targets"][0] if legal["valid_targets"] else None,
                 "guess": legal["guess_options"][0] if legal["guess_options"] else None,
             }
-            resp = _run(ctrl.handle_event({"type": "human_move", "payload": human_move}))
+            resp = _run(ctrl.handle_event({"type": "human_move", "player_id": "human", "payload": human_move}))
             self.assertTrue(resp["ok"])
             self.assertEqual(resp["awaiting"], "human")
             self._assert_committed_matches_live(ctrl)
@@ -160,10 +160,10 @@ class TestRefereeRunner(unittest.TestCase):
                 seed=7,
             )
         )
-        ver_before = ctrl.session.get_view()["state_version"]
-        res = _run(ctrl.handle_event({"type": "human_move", "payload": {"card_id": "nonexistent", "mode": "sane"}}))
+        ver_before = ctrl.session.get_view("human")["state_version"]
+        res = _run(ctrl.handle_event({"type": "human_move", "player_id": "human", "payload": {"card_id": "nonexistent", "mode": "sane"}}))
         self.assertFalse(res["ok"])
-        view_after = ctrl.session.get_view()
+        view_after = ctrl.session.get_view("human")
         self.assertGreater(view_after["state_version"], ver_before)
         self.assertTrue(view_after["last_error"])
         self.assertFalse(ctrl.session.human_move_pending)
@@ -222,7 +222,7 @@ class TestRefereeRunner(unittest.TestCase):
         resp = _run(ctrl.handle_event({"type": "return_lobby", "payload": {}}))
         self.assertEqual(resp["phase"], "lobby")
         self.assertEqual(len(ctrl.cpu_agents), 0)
-        self.assertEqual(ctrl.session.get_view()["phase"], "lobby")
+        self.assertEqual(ctrl.session.get_view("human")["phase"], "lobby")
         self.assertIsNone(ctrl.session.committed_state)
 
     def test_illegal_move_falls_back_cleanly(self) -> None:
@@ -458,7 +458,7 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         state["players"][1]["hand"] = ["the_boxer"]
         session.set_live_state(state)
         session.publish(state, {"interactive": True}, commit=True)
-        ver_before = session.get_view()["state_version"]
+        ver_before = session.get_view("human")["state_version"]
         registry = GameRegistry()
         gid = registry.add_session(session)
         base = f"/api/games/{gid}"
@@ -480,7 +480,7 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "nonexistent", "mode": "sane"})
         self.assertEqual(code, 400)
         self.assertFalse(body["ok"])
-        self.assertEqual(session.get_view()["state_version"], ver_before)
+        self.assertEqual(session.get_view("human")["state_version"], ver_before)
 
         # 2. Invalid guess -> 400
         code, body = _invoke_handler(

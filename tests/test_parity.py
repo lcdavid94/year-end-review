@@ -117,7 +117,7 @@ class TestRefereeEngineParity(unittest.TestCase):
                     self.assertTrue(res["ok"], f"seed={seed} engine human move failed: {res}")
                     if eng_state["phase"] == "turn_start":
                         engine.advance_until_input(eng_state)
-                    _run(ctrl.handle_event({"type": "human_move", "payload": hm}))
+                    _run(ctrl.handle_event({"type": "human_move", "player_id": "human", "payload": hm}))
 
             assert ctrl.state is not None
             self.assertEqual(eng_state["phase"], "match_over", f"seed={seed} did not finish")

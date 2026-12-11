@@ -122,7 +122,7 @@ class TestCommittedStateStaysCurrent(unittest.TestCase):
                     break
                 self.assertEqual(live["players"][live["current_player_idx"]]["id"], "human")
                 move = rr.build_fallback_move(live, "human")
-                _run(ctrl.handle_event({"type": "human_move", "payload": move}))
+                _run(ctrl.handle_event({"type": "human_move", "player_id": "human", "payload": move}))
 
         self.assertGreater(cpu_calls["n"], 0)
         self.assertEqual(mismatches, [])
@@ -169,17 +169,17 @@ class TestRefereeEventLoop(unittest.TestCase):
 
                 # Human plays; the CPU chain starts and the first CPU blocks while "thinking".
                 move = rr.build_fallback_move(session.committed_state, "human")
-                ok, err = session.validate_human_move(move)
+                ok, err = session.validate_human_move(move, "human")
                 self.assertTrue(ok, err)
-                session.submit({"type": "human_move", "payload": move})
+                session.submit({"type": "human_move", "player_id": "human", "payload": move})
                 await asyncio.wait_for(events["agent_started"].wait(), timeout=5.0)
 
                 # A human_move that reaches the referee mid-chain is dropped *and* reported.
-                version_before = session.get_view()["state_version"]
+                version_before = session.get_view("human")["state_version"]
                 session.human_move_pending = True
-                session.submit({"type": "human_move", "payload": move})
-                await _wait_until(lambda: session.get_view()["state_version"] > version_before)
-                self.assertTrue(session.get_view()["last_error"])
+                session.submit({"type": "human_move", "player_id": "human", "payload": move})
+                await _wait_until(lambda: session.get_view("human")["state_version"] > version_before)
+                self.assertTrue(session.get_view("human")["last_error"])
                 self.assertFalse(session.human_move_pending)
 
                 # New game cancels the running chain and publishes a fresh match.

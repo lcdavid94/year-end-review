@@ -69,20 +69,20 @@
           <!-- TOP-RIGHT CORNER ACTIONS (visible on round_over / match_over) -->
           <div id="table-corner-actions" class="table-corner-actions hidden"></div>
 
-          <!-- TOP ROW: TOP SEAT (cpu-2) -->
+          <!-- TOP ROW: TOP SEAT (2nd player after you in turn order) -->
           <div class="table-top-row">
-            <div class="seat-slot seat-top" id="seat-cpu-2"></div>
+            <div class="seat-slot seat-top" id="seat-top"></div>
           </div>
 
-          <!-- MIDDLE ROW: LEFT SEAT (cpu-1) + CENTER DECK & DISCARD ARENA + RIGHT SEAT (cpu-3) -->
+          <!-- MIDDLE ROW: LEFT SEAT (next player) + CENTER DECK & DISCARD ARENA + RIGHT SEAT (3rd player) -->
           <div class="table-mid-row">
-            <div class="seat-slot seat-left" id="seat-cpu-1"></div>
+            <div class="seat-slot seat-left" id="seat-left"></div>
 
             <div class="felt-center">
-              <div class="felt-discard-zone zone-top" id="discard-lane-cpu-2"></div>
+              <div class="felt-discard-zone zone-top" id="discard-lane-top"></div>
 
               <div class="felt-center-mid">
-                <div class="felt-discard-zone zone-left" id="discard-lane-cpu-1"></div>
+                <div class="felt-discard-zone zone-left" id="discard-lane-left"></div>
 
                 <div class="felt-focal">
                   <div class="center-deck-dock" id="deck-pile">
@@ -111,13 +111,13 @@
                   <div id="special-action-panel" class="center-overlay hidden"></div>
                 </div>
 
-                <div class="felt-discard-zone zone-right" id="discard-lane-cpu-3"></div>
+                <div class="felt-discard-zone zone-right" id="discard-lane-right"></div>
               </div>
 
-              <div class="felt-discard-zone zone-bottom" id="discard-lane-human"></div>
+              <div class="felt-discard-zone zone-bottom" id="discard-lane-self"></div>
             </div>
 
-            <div class="seat-slot seat-right" id="seat-cpu-3"></div>
+            <div class="seat-slot seat-right" id="seat-right"></div>
           </div>
 
           <!-- BOTTOM SEAT: HUMAN PLAYER -->
