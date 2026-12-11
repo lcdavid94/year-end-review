@@ -6,6 +6,7 @@ import unittest
 import engine
 from game_session import GameSession
 import referee_runner as rr
+from game_registry import GameRegistry
 from server import GameHTTPHandler
 
 
@@ -404,7 +405,7 @@ class _InMemoryHTTPResult:
         self.body = io.BytesIO()
 
 
-def _invoke_handler(session: GameSession, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+def _invoke_handler(registry: GameRegistry, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
     raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
     res = _InMemoryHTTPResult()
 
@@ -412,7 +413,7 @@ def _invoke_handler(session: GameSession, method: str, path: str, payload: dict 
         pass
 
     srv = _DummyServer()
-    srv.session = session  # type: ignore[attr-defined]
+    srv.registry = registry  # type: ignore[attr-defined]
 
     handler = object.__new__(GameHTTPHandler)
     handler.server = srv  # type: ignore[assignment]
@@ -458,44 +459,70 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         session.set_live_state(state)
         session.publish(state, {"interactive": True}, commit=True)
         ver_before = session.get_view()["state_version"]
+        registry = GameRegistry()
+        gid = registry.add_session(session)
+        base = f"/api/games/{gid}"
 
         # 0. GET /api/config returns static themes + catalog; GET /api/state omits them
-        code_cfg, cfg = _invoke_handler(session, "GET", "/api/config")
+        code_cfg, cfg = _invoke_handler(registry, "GET", "/api/config")
         self.assertEqual(code_cfg, 200)
         self.assertEqual(cfg["default_theme"], "zh")
         self.assertIn("zh", cfg["themes"])
         self.assertIn("catalog", cfg["themes"]["zh"])
 
-        code, view = _invoke_handler(session, "GET", "/api/state")
+        code, view = _invoke_handler(registry, "GET", f"{base}/state")
         self.assertEqual(code, 200)
         self.assertEqual(view["state_version"], ver_before)
         self.assertNotIn("themes", view)
         self.assertNotIn("catalog", view)
 
         # 1. Illegal card -> 400, state_version unchanged
-        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "nonexistent", "mode": "sane"})
+        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "nonexistent", "mode": "sane"})
         self.assertEqual(code, 400)
         self.assertFalse(body["ok"])
         self.assertEqual(session.get_view()["state_version"], ver_before)
 
         # 2. Invalid guess -> 400
         code, body = _invoke_handler(
-            session, "POST", "/api/move", {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": "abc"}
+            registry, "POST", f"{base}/move", {"card_id": "investigators", "mode": "sane", "target": "cpu-1", "guess": "abc"}
         )
         self.assertEqual(code, 400)
         self.assertFalse(body["ok"])
 
         # 3. Legal move -> 200 and queued
-        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "the_urchin", "mode": "sane"})
+        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"})
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0]["type"], "human_move")
 
         # 4. Double submit while pending -> 400
-        code, body = _invoke_handler(session, "POST", "/api/move", {"card_id": "the_urchin", "mode": "sane"})
+        code, body = _invoke_handler(registry, "POST", f"{base}/move", {"card_id": "the_urchin", "mode": "sane"})
         self.assertEqual(code, 400)
         self.assertFalse(body["ok"])
+
+        # 5. Control events are routed to the game's queue
+        code, body = _invoke_handler(registry, "POST", f"{base}/next-round", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(submitted[-1]["type"], "next_round")
+
+    def test_unknown_game_and_routes_return_404(self) -> None:
+        registry = GameRegistry()
+        gid = registry.add_session(GameSession())
+
+        code, body = _invoke_handler(registry, "GET", "/api/games/nope/state")
+        self.assertEqual(code, 404)
+        self.assertEqual(body["code"], "game_not_found")
+        code, body = _invoke_handler(registry, "POST", "/api/games/nope/move", {"card_id": "x"})
+        self.assertEqual(code, 404)
+        self.assertEqual(body["code"], "game_not_found")
+
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/bogus", {})
+        self.assertEqual(code, 404)
+        code, _ = _invoke_handler(registry, "GET", "/api/state")
+        self.assertEqual(code, 404)
+        code, _ = _invoke_handler(registry, "GET", "/api/games/../state")
+        self.assertEqual(code, 404)
 
 
 if __name__ == "__main__":

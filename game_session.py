@@ -50,12 +50,6 @@ class GameSession:
         with self.lock:
             self._live_state = state
 
-    def get_config(self) -> dict[str, Any]:
-        return {
-            "default_theme": themes.DEFAULT_THEME,
-            "themes": themes.get_all_themes_payload(),
-        }
-
     def publish_lobby(self, theme_id: str | None = None) -> dict[str, Any]:
         tid = themes.normalize_theme(theme_id)
         with self.lock:

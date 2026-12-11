@@ -361,7 +361,13 @@ class RefereeController:
                     stop_task = asyncio.create_task(stop_event.wait())
                     wait_set.add(stop_task)
 
-                done, pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                try:
+                    done, pending = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError:
+                    # Cancelled from outside (e.g. the game was removed): don't orphan the waiters.
+                    for p in wait_set:
+                        p.cancel()
+                    raise
                 for p in pending:
                     p.cancel()
                     try:

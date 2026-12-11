@@ -285,6 +285,7 @@
     "label_effect_mode": "选择效果（你已卷疯！）",
     "move_rejected": "出牌被拒绝，请重新选择。",
     "submit_failed": "提交失败，请重试。",
+    "game_expired": "这桌已过期或服务器已重启，已为你开一张新桌。",
     "guide_col_value": "点数",
     "guide_col_card": "角色卡",
     "guide_col_type": "类型",

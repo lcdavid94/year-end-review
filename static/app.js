@@ -1,3 +1,6 @@
+// Game id comes from ?game=<id>; a tab without one (or with an expired one) creates a fresh game.
+let gameId = new URLSearchParams(window.location.search).get("game");
+let createGamePromise = null;
 let currentState = null;
 let prevStateSnapshot = null;
 let lastSeenSessionId = null;
@@ -55,6 +58,46 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function gameUrl(action, id = gameId) {
+  return `/api/games/${encodeURIComponent(id || "")}/${action}`;
+}
+
+// Shared by the poll loop and the start button so concurrent callers never create two games.
+function ensureGame() {
+  if (gameId) return Promise.resolve();
+  if (!createGamePromise) {
+    createGamePromise = createGame().finally(() => {
+      createGamePromise = null;
+    });
+  }
+  return createGamePromise;
+}
+
+// The server forgot game `requestedId` (idle expiry or restart): drop the id so the next poll/ensureGame
+// starts fresh. Only if the page is still on that game: a late reply must never discard a newer game.
+function handleGameNotFound(res, requestedId) {
+  if (res && res.code === "game_not_found") {
+    if (gameId === requestedId) gameId = null;
+    return true;
+  }
+  return false;
+}
+
+async function createGame() {
+  const res = await postJson("/api/games", { theme: selectedThemeId });
+  if (!res || !res.ok || !res.game_id) {
+    const err = new Error((res && res.error) || "Could not create a game.");
+    err.isCreateGameError = true;
+    throw err;
+  }
+  gameId = res.game_id;
+  const url = new URL(window.location.href);
+  url.searchParams.set("game", gameId);
+  window.history.replaceState(null, "", url);
+  lastSeenSessionId = null;
+  lastSeenVersion = -1;
 }
 
 async function postJson(url, payload = {}) {
@@ -616,7 +659,22 @@ function renderTableCenter(state, prev, stepMeta) {
         b.disabled = true;
         b.textContent = ui("dealing_next");
       });
-      await postJson("/api/next-round", {});
+      const requestedId = gameId;
+      let res = null;
+      try {
+        res = await postJson(gameUrl("next-round", requestedId), {});
+      } catch (err) {
+        res = null;
+      }
+      if (!res || !res.ok) {
+        pendingSubmission = false;
+        const expired = handleGameNotFound(res, requestedId);
+        document.querySelectorAll(".js-next-round-btn").forEach((b) => {
+          b.disabled = expired;
+          b.textContent = primaryLabel;
+        });
+        setText("status-text", expired ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+      }
     };
 
     const triggerPlayAgain = () => {
@@ -1163,6 +1221,7 @@ async function submitMove(movePayload) {
   if (pendingSubmission) return;
   pendingSubmission = true;
   const submittedVersion = lastSeenVersion;
+  const requestedId = gameId;
   if (currentState) renderActionControls(currentState, true);
 
   clearSubmitSafetyTimer();
@@ -1175,11 +1234,11 @@ async function submitMove(movePayload) {
   }, 8000);
 
   try {
-    const res = await postJson("/api/move", movePayload);
+    const res = await postJson(gameUrl("move", requestedId), movePayload);
     if (!res || !res.ok) {
       clearSubmitSafetyTimer();
       pendingSubmission = false;
-      const errText = (res && res.error) || ui("move_rejected");
+      const errText = handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("move_rejected");
       setText("status-text", errText);
       if (currentState) renderActionControls(currentState, Boolean(currentState.is_your_turn));
     }
@@ -1310,8 +1369,17 @@ function renderState(state) {
 
 async function pollState() {
   try {
-    const res = await fetch("/api/state", { cache: "no-store" });
+    await ensureGame();
+    const requestedId = gameId;
+    const res = await fetch(gameUrl("state", requestedId), { cache: "no-store" });
+    if (gameId !== requestedId) return; // The page switched games meanwhile; this reply is stale.
+    if (res.status === 404) {
+      // Game expired or the server restarted: start a fresh one on the next poll.
+      gameId = null;
+      return;
+    }
     const data = await res.json();
+    if (gameId !== requestedId) return;
     const sessionChanged = Boolean(data.session_id && data.session_id !== lastSeenSessionId);
     if (sessionChanged) {
       lastSeenSessionId = data.session_id;
@@ -1333,7 +1401,8 @@ async function pollState() {
       renderState(data);
     }
   } catch (err) {
-    document.getElementById("status-text").textContent = "Reconnecting to local server...";
+    document.getElementById("status-text").textContent =
+      err && err.isCreateGameError ? err.message : "Reconnecting to local server...";
   }
 }
 
@@ -1372,13 +1441,32 @@ document.getElementById("btn-start-match").onclick = async () => {
     cpus,
   };
 
-  forceLobby = false;
-  await postJson("/api/new-game", payload);
-  document.getElementById("status-text").textContent = ui("starting_match");
-  setTimeout(() => {
+  const resetButton = () => {
     btn.disabled = false;
     btn.textContent = ui("btn_start_match");
-  }, 1500);
+  };
+  let res = null;
+  try {
+    await ensureGame();
+    let requestedId = gameId;
+    res = await postJson(gameUrl("new-game", requestedId), payload);
+    if (handleGameNotFound(res, requestedId)) {
+      // Expired between the last poll and this click: start the match in a fresh game instead.
+      await ensureGame();
+      requestedId = gameId;
+      res = await postJson(gameUrl("new-game", requestedId), payload);
+    }
+  } catch (err) {
+    res = { ok: false, error: (err && err.isCreateGameError && err.message) || ui("submit_failed") };
+  }
+  if (!res || !res.ok) {
+    setText("status-text", (res && res.error) || ui("submit_failed"));
+    resetButton();
+    return;
+  }
+  forceLobby = false;
+  document.getElementById("status-text").textContent = ui("starting_match");
+  setTimeout(resetButton, 1500);
 };
 
 document.getElementById("btn-new-game-header").onclick = () => {

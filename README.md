@@ -12,6 +12,8 @@ python play_offline.py
 
 This starts the local web server and background referee at `http://127.0.0.1:8765` and opens your browser automatically. Use `--no-browser` to skip auto-opening.
 
+Each browser tab gets its own game, identified by `?game=<id>` in the URL (reload or bookmark it to keep playing the same game). Several games can run at once; games idle for 6 hours are cleaned up when room is needed (`--max-games`, default 64).
+
 ## Features
 
 - **27-card workplace satire deck**:
@@ -26,9 +28,10 @@ This starts the local web server and background referee at `http://127.0.0.1:876
 
 ## Project Structure
 
-- [play_offline.py](play_offline.py) — Single entry point (HTTP server + in-memory `GameSession` + referee thread + local NN bots)
+- [play_offline.py](play_offline.py) — Single entry point (HTTP server + `GameRegistry` + shared referee event loop + local NN bots)
+- [game_registry.py](game_registry.py) — Thread-safe registry of concurrent games: one `GameSession` + `RefereeController` task per game id, idle reaping
 - [game_session.py](game_session.py) — Thread-safe in-memory state, monotonic `state_version`, and synchronous move validation
-- [server.py](server.py) — HTTP handler & `make_server()` factory serving `static/`, `/api/config`, and `/api/state`
+- [server.py](server.py) — HTTP handler & `make_server()` factory serving `static/`, `/api/config`, `POST /api/games`, and game-scoped `/api/games/<id>/{state,move,new-game,next-round,lobby}`
 - [engine.py](engine.py) — Deterministic 27-card rules engine emitting structured turn/move events
 - [presentation.py](presentation.py) — Pure visual-beat projector & privacy filter for animations
 - [referee_runner.py](referee_runner.py) — Async referee controller animating engine events and driving CPU turns
