@@ -264,7 +264,13 @@ class GameSession:
                 seat["name"] = _clean_name(name, seat["name"] or self._fallback_name(index))
             self._bump_lobby()
 
-    def begin_match(self, theme: Any = None, sanity_check_stop_on_insane: Any = True) -> dict[str, Any]:
+    def begin_match(
+        self,
+        theme: Any = None,
+        sanity_check_stop_on_insane: Any = True,
+        shuffle_seats: Any = True,
+        random_start: Any = True,
+    ) -> dict[str, Any]:
         """Accept a match start: build its config and lock the seats until the table returns to the lobby.
 
         Without the lock, a seat could change between this moment and the referee publishing the match
@@ -272,7 +278,7 @@ class GameSession:
         Starting again while locked (a restart) is fine: the seats are unchanged.
         """
         with self.lock:
-            config = self.match_config(theme, sanity_check_stop_on_insane)
+            config = self.match_config(theme, sanity_check_stop_on_insane, shuffle_seats, random_start)
             self._seats_locked = True
             return config
 
@@ -287,8 +293,17 @@ class GameSession:
                                 token=None, reclaimable=False)
             self._bump_lobby()
 
-    def match_config(self, theme: Any = None, sanity_check_stop_on_insane: Any = True) -> dict[str, Any]:
-        """Build engine.create_match's config from the seats; refuses while a seat is still open."""
+    def match_config(
+        self,
+        theme: Any = None,
+        sanity_check_stop_on_insane: Any = True,
+        shuffle_seats: Any = True,
+        random_start: Any = True,
+    ) -> dict[str, Any]:
+        """Build engine.create_match's config from the seats; refuses while a seat is still open.
+
+        By default the turn order is shuffled and the first player is random; the host can turn either off.
+        """
         with self.lock:
             waiting = [i + 1 for i, s in enumerate(self.seats) if s["kind"] == "open"]
             if waiting:
@@ -296,6 +311,8 @@ class GameSession:
             return {
                 "theme": theme,
                 "sanity_check_stop_on_insane": bool(sanity_check_stop_on_insane),
+                "shuffle_seats": bool(shuffle_seats),
+                "random_start": bool(random_start),
                 "seats": [
                     {"id": s["id"], "name": s["name"], "is_human": s["kind"] == "human", "model": s["model"]}
                     for s in self.seats

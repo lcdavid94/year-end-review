@@ -113,7 +113,10 @@ body {
 .lobby-desc { color: var(--muted); margin-bottom: 18px; line-height: 1.5; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .form-group { display: flex; flex-direction: column; gap: 5px; }
-.form-group label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+.form-group label, .form-group-label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+.form-group label.check-option { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; color: var(--text); text-transform: none; letter-spacing: 0; cursor: pointer; }
+.form-group label.check-option input { width: auto; margin: 0; }
+.form-group label.check-option:has(input:disabled) { opacity: 0.7; cursor: not-allowed; }
 .form-group input, .form-group select, .form-group textarea {
   background: var(--bg);
   color: var(--text);

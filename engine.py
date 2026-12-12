@@ -148,6 +148,10 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
 
     `config["seats"]` (online play): exactly SEAT_COUNT entries of {id, name, is_human, model}, in turn
     order. Without it: the single-player layout, one human ("human") plus `config["cpus"]`.
+
+    `config["shuffle_seats"]` shuffles the turn order; `config["random_start"]` picks a random first
+    player for round 1 (later rounds start with the previous round's winner, as before). Both default
+    to off; with a seed they're reproducible.
     """
     tid = themes.normalize_theme(config.get("theme"))
     theme_meta = themes.load_theme(tid)["meta"]
@@ -172,6 +176,13 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
             name = (c.get("name") or f"CPU {i}").strip()
             players.append(_new_player(c.get("id") or f"cpu-{i}", name, False, c.get("model") or "nn_easy"))
 
+    # Its own stream, so seating doesn't shift the seeded deck.
+    order_rng = random.Random(f"seating:{seed}") if seed is not None else random.Random()
+    shuffled = bool(config.get("shuffle_seats"))
+    if shuffled:
+        order_rng.shuffle(players)
+    starting_idx = order_rng.randrange(len(players)) if config.get("random_start") else 0
+
     state: dict[str, Any] = {
         "match_id": f"match_{int(time.time())}_{random.randint(1000, 9999)}",
         "theme": tid,
@@ -180,8 +191,8 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
         "phase": "round_ready",
         "status_banner": themes.t(tid, "match_init_banner"),
         "players": players,
-        "current_player_idx": 0,
-        "starting_player_idx": 0,
+        "current_player_idx": starting_idx,
+        "starting_player_idx": starting_idx,
         "deck": [],
         "set_aside_card": None,
         "stowaway_eggs_available": True,
@@ -194,6 +205,12 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
         "turn_number": 0,
         "seed": seed,
     }
+    if shuffled:
+        add_log(
+            state,
+            themes.t(tid, "seat_order_log", order=" → ".join(p["name"] for p in players)),
+            kind="system",
+        )
     start_new_round(state, seed=seed)
     return state
 

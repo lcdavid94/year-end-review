@@ -467,8 +467,8 @@ def _seated_game() -> tuple[GameRegistry, str, GameSession, _FakeQueue]:
 
 
 def _start_match(session: GameSession) -> dict:
-    """Create a match from the session's seats, publish it, and return the live state."""
-    state = engine.create_match(session.match_config("zh"), seed=42)
+    """Create a match from the session's seats (in seat order, p1 first), publish it, and return the live state."""
+    state = engine.create_match(session.match_config("zh", shuffle_seats=False, random_start=False), seed=42)
     session.set_live_state(state)
     session.publish(state, {"interactive": True}, commit=True)
     return state
@@ -478,7 +478,7 @@ class TestHTTPServerEndpoints(unittest.TestCase):
     def test_http_move_validation_rejection_double_submit_and_accept(self) -> None:
         registry, gid, session, queue = _seated_game()
         host = session.host_token
-        state = engine.create_match(session.match_config("zh"), seed=42)
+        state = engine.create_match(session.match_config("zh", shuffle_seats=False, random_start=False), seed=42)
         state["current_player_idx"] = 0
         state["phase"] = "awaiting_move"
         state["players"][0]["hand"] = ["investigators", "the_urchin"]
@@ -626,6 +626,26 @@ class TestSeatsAndJoining(unittest.TestCase):
         cfg = queue.items[-1]["payload"]
         self.assertEqual([(s["id"], s["is_human"]) for s in cfg["seats"]],
                          [("p1", True), ("p2", True), ("p3", False), ("p4", False)])
+
+    def test_new_game_randomizes_seats_and_starter_by_default_and_host_can_opt_out(self) -> None:
+        registry, gid, session, queue = _seated_game()
+        base = f"/api/games/{gid}"
+        code, _ = _invoke_handler(registry, "POST", f"{base}/new-game", {}, session.host_token)
+        self.assertEqual(code, 200)
+        cfg = queue.items[-1]["payload"]
+        self.assertTrue(cfg["shuffle_seats"])
+        self.assertTrue(cfg["random_start"])
+
+        session.publish_lobby("zh")
+        code, _ = _invoke_handler(registry, "POST", f"{base}/new-game",
+                                  {"shuffle_seats": False, "random_start": False}, session.host_token)
+        self.assertEqual(code, 200)
+        cfg = queue.items[-1]["payload"]
+        self.assertFalse(cfg["shuffle_seats"])
+        self.assertFalse(cfg["random_start"])
+        state = engine.create_match(cfg, seed=7)
+        self.assertEqual([p["id"] for p in state["players"]], ["p1", "p2", "p3", "p4"])
+        self.assertEqual(state["current_player_idx"], 0)
 
     def test_cannot_start_with_an_open_seat_or_change_seats_mid_match(self) -> None:
         registry, gid, session, queue = _seated_game()

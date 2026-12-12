@@ -345,6 +345,32 @@ class TestYearEndReviewEngine(unittest.TestCase):
             engine.start_new_round(s1)
             engine.start_new_round(s2)
 
+    def test_seating_options_shuffle_order_and_pick_starter(self):
+        seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": i == 1, "model": "nn_easy"} for i in range(1, 5)]
+        plain = engine.create_match({"seats": seats}, seed=3)
+        self.assertEqual([p["id"] for p in plain["players"]], ["p1", "p2", "p3", "p4"])
+        self.assertEqual(plain["current_player_idx"], 0)
+        self.assertFalse(any("出牌顺序" in e["text"] for e in plain["public_log"]))
+
+        orders, starters = set(), set()
+        for seed in range(40):
+            cfg = {"seats": seats, "shuffle_seats": True, "random_start": True}
+            state = engine.create_match(cfg, seed=seed)
+            again = engine.create_match(cfg, seed=seed)
+            ids = tuple(p["id"] for p in state["players"])
+            self.assertEqual(sorted(ids), ["p1", "p2", "p3", "p4"])
+            self.assertEqual(ids, tuple(p["id"] for p in again["players"]))
+            self.assertEqual(state["current_player_idx"], again["current_player_idx"])
+            self.assertEqual(state["current_player_idx"], state["starting_player_idx"])
+            # Seating has its own random stream: the seeded deck is the same as without it.
+            self.assertEqual(state["deck"], engine.create_match({"seats": seats}, seed=seed)["deck"])
+            starter = state["players"][state["current_player_idx"]]
+            self.assertIn(starter["name"], state["status_banner"])
+            orders.add(ids)
+            starters.add(starter["id"])
+        self.assertGreater(len(orders), 1)
+        self.assertEqual(starters, {"p1", "p2", "p3", "p4"})
+
     def test_integral_float_guess_is_still_accepted(self):
         state = engine.create_match({}, seed=15)
         state["current_player_idx"] = 0

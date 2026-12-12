@@ -198,7 +198,12 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
             elif action == "reissue":
                 session.reissue_seat(body.get("index"))
             elif action == "new-game":
-                config = session.begin_match(body.get("theme"), body.get("sanity_check_stop_on_insane", True))
+                config = session.begin_match(
+                    body.get("theme"),
+                    body.get("sanity_check_stop_on_insane", True),
+                    shuffle_seats=body.get("shuffle_seats", True),
+                    random_start=body.get("random_start", True),
+                )
                 session.submit({"type": "new_game", "payload": config})
             else:
                 session.submit({"type": _EVENT_ROUTES[action], "payload": body})

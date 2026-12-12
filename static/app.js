@@ -185,6 +185,9 @@ function applyThemeStaticUI(force = false) {
   setText("label-sanity-mode", ui("label_sanity_mode"));
   setText("opt-sanity-one", ui("sanity_one_by_one"));
   setText("opt-sanity-all", ui("sanity_all_at_once"));
+  setText("label-table-order", ui("label_table_order"));
+  setText("opt-shuffle-seats", ui("opt_shuffle_seats"));
+  setText("opt-random-start", ui("opt_random_start"));
   setText("section-cpus", ui("section_cpus"));
   const startBtn = document.getElementById("btn-start-match");
   if (startBtn && !startBtn.disabled) startBtn.textContent = ui("btn_start_match");
@@ -255,6 +258,8 @@ function renderLobby(state) {
   if (nameInput && mySeat && document.activeElement !== nameInput) nameInput.value = mySeat.name;
   if (nameInput) nameInput.disabled = !isHost;
   document.getElementById("sanity-mode").disabled = !isHost;
+  document.getElementById("shuffle-seats").disabled = !isHost;
+  document.getElementById("random-start").disabled = !isHost;
 
   const openSeats = seats.filter((seat) => seat.kind === "open").length;
   const startBtn = document.getElementById("btn-start-match");
@@ -1703,6 +1708,8 @@ document.getElementById("btn-start-match").onclick = async () => {
       {
         theme: selectedThemeId,
         sanity_check_stop_on_insane: document.getElementById("sanity-mode").value === "one_by_one",
+        shuffle_seats: document.getElementById("shuffle-seats").checked,
+        random_start: document.getElementById("random-start").checked,
       },
       requestedId
     );
