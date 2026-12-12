@@ -46,10 +46,11 @@ Things to know:
   - **Sane tokens (2 to win)**: `清醒标记` — leave on time and still get a great review
   - **Insane tokens (3 to win)**: `疯狂标记` — promoted, but lost your hair
   - **Sanity Check (`半夜看群`)**: Insane players flip 1 deck card per Other World card in their discard at turn start; flipping an Other World card eliminates them
-- **3 local PyTorch PPO difficulty levels** (CPU inference, <1ms per move):
-  - `nn_easy` (`models/ppo_easy.pt`) — default
-  - `nn_medium` (`models/ppo_medium.pt`)
-  - `nn_hard` (`models/ppo_hard.pt`)
+- **3 local PyTorch PPO difficulty levels** (CPU inference, <1ms per move), all playing one model (`models/ppo.pt`, any table size from 3 to 6) with different amounts of randomness:
+  - `nn_easy` — default; mostly random moves, but never one that knocks itself out
+  - `nn_medium` — the model's choice about two moves in three
+  - `nn_hard` — always the model's top move
+  - Measured against rule bots (win share ÷ fair share, 3–6 players): easy ≈ 0.6, medium ≈ 0.9, hard ≈ 1.2
 - **Backend-driven step-by-step pacing**: smooth solid card animations, sanity check reveals, target highlights, speech bubbles, modal result overlay, and live human-view card counter.
 
 ## Project Structure
@@ -76,4 +77,17 @@ python -m unittest discover -s tests -v
 
 ```bash
 python rl/train_ppo.py --iterations 100 --steps-per-iter 4096
+```
+
+This writes `models/ppo.pt`. To try longer runs without touching the shipped model, train into `runs/` (git-ignored), save checkpoints, and compare them on identical games:
+
+```bash
+python rl/train_ppo.py --save-dir runs/long --iterations 1000 --checkpoint-every 100 --eval-every 25
+python rl/compare_checkpoints.py runs/long
+```
+
+After replacing the model, re-check the difficulty levels (`DIFFICULTY_DEFAULTS` in `rl/nn_agent.py`):
+
+```bash
+python rl/calibrate_difficulty.py
 ```

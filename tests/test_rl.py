@@ -304,7 +304,7 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             models_dir = Path(tmp) / "models"
-            PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=64).save(models_dir / "ppo_hard.pt")
+            PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=64).save(models_dir / "ppo.pt")
 
             session = GameSession()
             factory = make_nn_agent_factory(models_dir=models_dir)
@@ -333,14 +333,14 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
     def test_nn_agent_plays_every_table_size_with_a_current_model_and_4p_with_a_legacy_one(self) -> None:
         import asyncio
         from rl.model import PolicyValueMLP
-        from rl.nn_agent import make_nn_agent_factory
+        from rl.nn_agent import DIFFICULTY_DEFAULTS, make_nn_agent_factory
 
         with tempfile.TemporaryDirectory() as tmp:
             for layout, sizes in ((CURRENT, TABLE_SIZES), (LEGACY, (3, 4))):
                 models_dir = Path(tmp) / f"m{layout.max_seats}"
-                PolicyValueMLP(layout.obs_dim, layout.num_actions, hidden_dim=32).save(models_dir / "ppo_hard.pt")
-                for block in (False, True):
-                    agent = make_nn_agent_factory(models_dir=models_dir, block_self_defeating_moves=block)("x", "nn_hard")
+                PolicyValueMLP(layout.obs_dim, layout.num_actions, hidden_dim=32).save(models_dir / "ppo.pt")
+                for difficulty in DIFFICULTY_DEFAULTS:
+                    agent = make_nn_agent_factory(models_dir=models_dir, seed=1)("x", difficulty)
                     for n in sizes:
                         seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "nn_hard"} for i in range(1, n + 1)]
                         state = engine.create_match({"seats": seats}, seed=n)
@@ -361,17 +361,90 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
         self.assertTrue(all(set(r) == {"random", "heuristic"} for r in results.values()))
         self.assertEqual(len(format_eval(results).splitlines()), len(TABLE_SIZES))
 
-    def test_saved_checkpoints_load_with_weights_only_true(self) -> None:
+    def test_long_run_checkpoints_eval_log_and_comparison(self) -> None:
+        import json
+        from rl.compare_checkpoints import compare, format_table
         from rl.model import PolicyValueMLP
-        from rl.nn_agent import MODELS_DIR
+        from rl.train_ppo import train
 
-        for name in ("ppo_easy.pt", "ppo_medium.pt", "ppo_hard.pt"):
-            ckpt = MODELS_DIR / name
-            if not ckpt.exists():
-                self.skipTest(f"{ckpt} not present")
-            model = PolicyValueMLP.load(ckpt, device="cpu")
-            # Shipped checkpoints may still use the original 4-seat layout; either layout must be recognised.
-            self.assertIn(layout_for_dims(model.obs_dim, model.num_actions), (CURRENT, LEGACY))
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            train(iterations=2, steps_per_iter=64, hidden_dim=16, save_dir=run, eval_every=100, eval_matches=1,
+                  checkpoint_every=1, force_cpu=True)
+            ckpts = sorted(run.glob("ckpt_iter*.pt"))
+            self.assertEqual([c.name for c in ckpts], ["ckpt_iter0001.pt", "ckpt_iter0002.pt"])
+            log = [json.loads(line) for line in (run / "eval_log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([entry["iteration"] for entry in log], [1, 2])
+            self.assertEqual(set(log[0]["win_rates"]), {str(n) for n in TABLE_SIZES})
+
+            legacy = Path(tmp) / "legacy.pt"
+            PolicyValueMLP(LEGACY.obs_dim, LEGACY.num_actions, hidden_dim=16).save(legacy)
+            results = compare([*ckpts, legacy], matches=1, workers=1)
+            self.assertEqual(set(results[str(ckpts[0])]), set(TABLE_SIZES))
+            self.assertEqual(set(results[str(legacy)]), {3, 4})  # the 4-seat layout only plays what it covers
+            # Same seeds: the same model twice gives the same numbers.
+            again = compare([ckpts[0]], matches=1, workers=1)
+            self.assertEqual(again[str(ckpts[0])], results[str(ckpts[0])])
+            table = format_table(results, TABLE_SIZES, 1)
+            self.assertIn("ckpt_iter0002.pt", table)
+            self.assertIn("6p", table)
+
+    def test_shipped_model_loads_with_weights_only_true_and_covers_six_seats(self) -> None:
+        from rl.model import PolicyValueMLP
+        from rl.nn_agent import MODEL_FILE, MODELS_DIR
+
+        ckpt = MODELS_DIR / MODEL_FILE
+        if not ckpt.exists():
+            self.skipTest(f"{ckpt} not present")
+        model = PolicyValueMLP.load(ckpt, device="cpu")
+        self.assertIs(layout_for_dims(model.obs_dim, model.num_actions), CURRENT)
+
+    def test_play_styles_random_moves_block_and_greedy(self) -> None:
+        import random
+        from rl.model import PolicyValueMLP
+        from rl.nn_agent import PlayStyle, choose_action
+
+        net = PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=16)
+        all_random_blocked = PlayStyle(random_move_share=1.0, block_self_defeating=True)
+        checked = 0
+        for seed in range(40):
+            seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "nn_hard"} for i in range(1, 5)]
+            state = engine.create_match({"seats": seats}, seed=seed)
+            engine.advance_until_input(state)
+            if state["phase"] != "awaiting_move":
+                continue
+            pid = state["players"][state["current_player_idx"]]["id"]
+            moves = [action_idx_to_move(state, pid, i, CURRENT)
+                     for i, ok in enumerate(legal_action_mask(state, pid, CURRENT)) if ok]
+            has_safe = any(not rule_policy.is_self_defeating(state, pid, m) for m in moves)
+            rng = random.Random(seed)
+            for _ in range(10):
+                move = choose_action(net, CURRENT, state, pid, all_random_blocked, rng)
+                self.assertIn(move, moves)
+                if has_safe:
+                    self.assertFalse(rule_policy.is_self_defeating(state, pid, move))
+                    checked += 1
+            greedy = [choose_action(net, CURRENT, state, pid, PlayStyle(greedy=True), random.Random(s)) for s in range(3)]
+            self.assertTrue(all(m == greedy[0] for m in greedy))
+        self.assertGreater(checked, 0)
+
+    def test_difficulty_calibration_reports_each_style(self) -> None:
+        from rl.calibrate_difficulty import calibrate, format_results, parse_style
+        from rl.model import PolicyValueMLP
+        from rl.nn_agent import PlayStyle
+
+        self.assertEqual(parse_style("t1.5,r0.3,b"),
+                         PlayStyle(temperature=1.5, random_move_share=0.3, block_self_defeating=True))
+        self.assertEqual(parse_style("greedy"), PlayStyle(greedy=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.pt"
+            PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=16).save(path)
+            styles = {"g": PlayStyle(greedy=True), "r": PlayStyle(random_move_share=0.5, block_self_defeating=True)}
+            results = calibrate(styles, model_path=path, matches=1, workers=1)
+            self.assertEqual({n: set(r) for n, r in results.items()}, {"g": set(TABLE_SIZES), "r": set(TABLE_SIZES)})
+            self.assertTrue(all(moves > 0 for r in results.values() for _, moves, _ in r.values()))
+            self.assertEqual(results, calibrate(styles, model_path=path, matches=1, workers=1))  # reproducible
+            self.assertIn("self-KO", format_results(results, TABLE_SIZES, 1))
 
 
 if __name__ == "__main__":

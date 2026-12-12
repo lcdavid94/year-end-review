@@ -6,12 +6,14 @@ Features:
 - Trains PolicyValueMLP via clipped PPO + GAE + entropy regularization.
 - Uses an opponent pool (latest self + past checkpoints + heuristic bot) to prevent cycling.
 - Practises every table size (3-6 players by default) with shuffled seating, so one model plays them all.
-- Automatically saves Easy / Medium / Hard difficulty checkpoints (under models/ unless --save-dir is given).
+- Saves the final model as ppo.pt (under models/ unless --save-dir is given); every difficulty plays it.
 - Prints live win-rate benchmarks vs. Random-Legal and Heuristic (rule bot) baselines for each table size.
 
 Usage:
     python rl/train_ppo.py --iterations 120 --steps-per-iter 4096
     python rl/train_ppo.py --save-dir runs/try1 --table-sizes 3 4 5 6 --size-weights 1 1 2 2
+    python rl/train_ppo.py --save-dir runs/long --iterations 1000 --checkpoint-every 100 --eval-every 25
+        (then compare the checkpoints: python rl/compare_checkpoints.py runs/long)
     (runs/ is git-ignored, so trial runs never touch models/ or show up as changes)
 """
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 from pathlib import Path
 import random
 import sys
@@ -34,7 +37,17 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-from rl.encoding import NUM_ACTIONS, OBS_DIM, TABLE_SIZES
+from rl import rule_policy
+from rl.encoding import (
+    CURRENT,
+    NUM_ACTIONS,
+    OBS_DIM,
+    TABLE_SIZES,
+    action_idx_to_move,
+    encode_observation,
+    layout_for_dims,
+    legal_action_mask,
+)
 from rl.env import YearEndReviewEnv, heuristic_policy, random_legal_policy
 from rl.model import PolicyValueMLP
 
@@ -50,11 +63,25 @@ def evaluate_win_rate(
     num_matches: int = 80,
     seed: int = 1234,
     device: torch.device | str = "cpu",
+    style: Any = None,
+    stats: dict[str, int] | None = None,
 ) -> float:
-    """Match-win share of `model` (one seat, greedy) against table_size - 1 opponents of `opponent_kind`
-    ('random' or 'heuristic'). Shared wins count fractionally; the fair share is 1 / table_size."""
+    """Match-win share of `model` (one seat, greedy unless `style`, an nn_agent.PlayStyle) against table_size - 1 opponents of `opponent_kind`
+    ('random' or 'heuristic'). Shared wins count fractionally; the fair share is 1 / table_size.
+
+    The same seed plays the same deals, so different models can be compared on identical games. Models with
+    the original 4-seat layout are supported (for table sizes it covers), so new runs can be compared with
+    the shipped checkpoints.
+
+    With `stats`, counts the model's decisions ("moves") and how many of them knocked itself out
+    ("self_defeating", rule_policy.is_self_defeating).
+    """
     model.eval()
+    layout = layout_for_dims(model.obs_dim, model.num_actions)
+    if table_size > layout.max_seats:
+        raise ValueError(f"This model's layout covers at most {layout.max_seats} players, not {table_size}.")
     rng = random.Random(seed)
+    style_rng = random.Random(f"style:{seed}")  # own stream, so the style's randomness doesn't change the deals
     env = YearEndReviewEnv(seed=seed, table_sizes=(table_size,))
     wins = 0.0
 
@@ -64,12 +91,27 @@ def evaluate_win_rate(
         while not done:
             pid = env.current_player_id()
             obs, mask = env.observe(pid)
-            if pid == LEARNER_ID:
+            if pid == LEARNER_ID and style is not None:
+                from rl.nn_agent import choose_action
+
+                move = choose_action(model, layout, env.state, pid, style, style_rng)
+                act = rule_policy.move_to_action_idx(env.state, pid, move)
+            elif pid == LEARNER_ID and layout is CURRENT:
                 act, _, _ = model.act(obs, mask, device=device, greedy=True)
+            elif pid == LEARNER_ID:
+                state = env.state
+                own_act, _, _ = model.act(
+                    encode_observation(state, pid, layout), legal_action_mask(state, pid, layout), device=device, greedy=True
+                )
+                act = rule_policy.move_to_action_idx(state, pid, action_idx_to_move(state, pid, own_act, layout))
             elif opponent_kind == "heuristic":
                 act = heuristic_policy(obs, mask, env.state, pid, rng=rng)
             else:
                 act = random_legal_policy(obs, mask, env.state, pid, rng=rng)
+            if stats is not None and pid == LEARNER_ID:
+                stats["moves"] = stats.get("moves", 0) + 1
+                if rule_policy.is_self_defeating(env.state, pid, action_idx_to_move(env.state, pid, act, CURRENT)):
+                    stats["self_defeating"] = stats.get("self_defeating", 0) + 1
             done, _ = env.step(act)
         winners = (env.state.get("match_winner") or {}).get("ids") or []
         if LEARNER_ID in winners:
@@ -291,12 +333,21 @@ def train(
     table_sizes: tuple[int, ...] = TABLE_SIZES,
     size_weights: tuple[float, ...] | None = None,
     eval_matches: int = 40,
+    checkpoint_every: int = 0,
+    force_cpu: bool = False,
 ) -> Path:
+    """Train and save the final model as ppo.pt in save_dir (all three difficulties play this one model).
+
+    With checkpoint_every > 0, also saves ckpt_iterNNNN.pt every that many rounds (and evaluates there), so a
+    long run can be compared afterwards (rl/compare_checkpoints.py). Every evaluation is appended to
+    save_dir/eval_log.jsonl. The learning step runs on the GPU when there is one (force_cpu=True: never); the
+    practice games always run on the CPU.
+    """
     rng = random.Random(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
-    train_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    train_device = torch.device("cuda" if torch.cuda.is_available() and not force_cpu else "cpu")
     # Single-step rollout inference is faster on CPU for a small MLP (no PCIe overhead)
     infer_device = torch.device("cpu")
     print(f"[PPO] OBS_DIM={OBS_DIM}, NUM_ACTIONS={NUM_ACTIONS}, train_device={train_device}, infer_device={infer_device}", flush=True)
@@ -306,8 +357,6 @@ def train(
     opponent_pool: list[PolicyValueMLP] = []
 
     save_dir.mkdir(parents=True, exist_ok=True)
-    easy_iter = max(1, int(iterations * 0.12))
-    med_iter = max(2, int(iterations * 0.40))
 
     t0 = time.time()
     for it in range(1, iterations + 1):
@@ -334,14 +383,13 @@ def train(
             if len(opponent_pool) > 8:
                 opponent_pool.pop(0)
 
-        if it == easy_iter:
-            model.save(save_dir / "ppo_easy.pt", {"iteration": it, "difficulty": "easy"})
-            print(f"[PPO] Saved {save_dir / 'ppo_easy.pt'} at iter {it}", flush=True)
-        if it == med_iter:
-            model.save(save_dir / "ppo_medium.pt", {"iteration": it, "difficulty": "medium"})
-            print(f"[PPO] Saved {save_dir / 'ppo_medium.pt'} at iter {it}", flush=True)
+        is_checkpoint = checkpoint_every > 0 and it % checkpoint_every == 0
+        if is_checkpoint:
+            ckpt_path = save_dir / f"ckpt_iter{it:04d}.pt"
+            model.save(ckpt_path, {"iteration": it, "checkpoint": True})
+            print(f"[PPO] Saved checkpoint {ckpt_path}", flush=True)
 
-        if it == 1 or it % eval_every == 0 or it == iterations:
+        if it == 1 or it % eval_every == 0 or it == iterations or is_checkpoint:
             eval_cpu = copy.deepcopy(model).to(infer_device)
             results = evaluate_by_table_size(
                 eval_cpu, table_sizes=table_sizes, num_matches=eval_matches, seed=100 + it, device=infer_device
@@ -353,11 +401,18 @@ def train(
                 f"{format_eval(results)}",
                 flush=True,
             )
+            with open(save_dir / "eval_log.jsonl", "a", encoding="utf-8") as log:
+                log.write(json.dumps({
+                    "iteration": it,
+                    "elapsed_s": round(elapsed, 1),
+                    "eval_matches": eval_matches,
+                    "win_rates": {str(n): r for n, r in results.items()},
+                }) + "\n")
 
-    hard_path = save_dir / "ppo_hard.pt"
-    model.save(hard_path, {"iteration": iterations, "difficulty": "hard"})
-    print(f"[PPO] Saved final model to {hard_path}", flush=True)
-    return hard_path
+    final_path = save_dir / "ppo.pt"
+    model.save(final_path, {"iteration": iterations})
+    print(f"[PPO] Saved final model to {final_path}", flush=True)
+    return final_path
 
 
 def main() -> None:
@@ -369,8 +424,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-every", type=int, default=10)
     parser.add_argument("--eval-matches", type=int, default=40, help="Evaluation matches per table size and opponent")
+    parser.add_argument("--checkpoint-every", type=int, default=0,
+                        help="Also save ckpt_iterNNNN.pt every N rounds, for rl/compare_checkpoints.py (0: off)")
+    parser.add_argument("--cpu", action="store_true",
+                        help="Keep the GPU free: run the learning step on the CPU too (about 1%% slower)")
     parser.add_argument("--save-dir", type=Path, default=ROOT_DIR / "models",
-                        help="Where to write ppo_easy/medium/hard.pt (default: models/, which the game uses)")
+                        help="Where to write ppo.pt (default: models/, which the game uses)")
     parser.add_argument("--table-sizes", type=int, nargs="+", default=list(TABLE_SIZES),
                         help="Table sizes to practise and evaluate (default: 3 4 5 6)")
     parser.add_argument("--size-weights", type=float, nargs="+", default=None,
@@ -390,6 +449,8 @@ def main() -> None:
         table_sizes=tuple(args.table_sizes),
         size_weights=tuple(args.size_weights) if args.size_weights else None,
         eval_matches=args.eval_matches,
+        checkpoint_every=args.checkpoint_every,
+        force_cpu=args.cpu,
     )
 
 

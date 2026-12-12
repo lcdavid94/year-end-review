@@ -21,7 +21,7 @@ import webbrowser
 
 from game_registry import GameRegistry
 from referee_runner import RefereeController
-from rl.nn_agent import MODELS_DIR, make_nn_agent_factory
+from rl.nn_agent import DIFFICULTY_DEFAULTS, MODEL_FILE, MODELS_DIR, make_nn_agent_factory
 from rule_bot import with_rule_bot
 from server import make_server
 
@@ -56,7 +56,7 @@ def main() -> None:
         "--default-difficulty",
         choices=["nn_easy", "nn_medium", "nn_hard"],
         default="nn_easy",
-        help="Checkpoint used if a seat selects a non-NN model in offline mode",
+        help="Difficulty an AI seat plays at if its model is not one of the NN difficulties",
     )
     parser.add_argument("--max-games", type=int, default=64, help="Maximum concurrent games kept in memory")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
@@ -64,20 +64,16 @@ def main() -> None:
     if args.public_url and not args.public_url.startswith(("http://", "https://")):
         parser.error("--public-url must start with http:// or https:// (e.g. https://example.trycloudflare.com)")
 
-    ckpt_map = {
-        "nn_easy": "ppo_easy.pt",
-        "nn_medium": "ppo_medium.pt",
-        "nn_hard": "ppo_hard.pt",
-    }
-    default_ckpt = ckpt_map[args.default_difficulty]
-    if not (MODELS_DIR / default_ckpt).exists():
+    if not (MODELS_DIR / MODEL_FILE).exists():
         raise SystemExit(
-            f"Model file {MODELS_DIR / default_ckpt} not found. "
-            "Run `python rl/train_ppo.py` first to train the local PyTorch models."
+            f"Model file {MODELS_DIR / MODEL_FILE} not found. "
+            "Run `python rl/train_ppo.py` first to train the local PyTorch model."
         )
 
     # AI seats set to "rule" use the temporary rule bot; all others use the neural networks.
-    factory = with_rule_bot(make_nn_agent_factory(models_dir=MODELS_DIR, default_checkpoint=default_ckpt))
+    factory = with_rule_bot(
+        make_nn_agent_factory(models_dir=MODELS_DIR, default_style=DIFFICULTY_DEFAULTS[args.default_difficulty])
+    )
     registry = GameRegistry(
         lambda session: RefereeController(
             agent_factory=factory,
