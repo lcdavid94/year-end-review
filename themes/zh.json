@@ -257,7 +257,7 @@
     "btn_mode_insane": "疯狂效果",
     "label_target": "目标：",
     "label_guess": "猜点数：",
-    "no_valid_targets": "场上没有可选目标（仍可打出，不触发目标效果）。",
+    "no_valid_targets": "场上没有可选目标：仍可打出，但整张牌的效果都不触发（包括额外回合等）。",
     "btn_play_card": "打出 {name}",
     "submitting_move": "出牌中...",
     "rlyeh_title": "🌊 裁员名单泄露 —— 立即结束本局？",
