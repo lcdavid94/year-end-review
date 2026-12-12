@@ -264,8 +264,10 @@ function renderLobby(state) {
   document.getElementById("sanity-mode").disabled = !isHost;
   document.getElementById("shuffle-seats").disabled = !isHost;
   const countSelect = document.getElementById("player-count");
-  countSelect.disabled = !isHost;
-  if (document.activeElement !== countSelect) countSelect.value = String(seats.length);
+  if (countSelect) {
+    countSelect.disabled = !isHost;
+    if (document.activeElement !== countSelect && seats.length) countSelect.value = String(seats.length);
+  }
   document.getElementById("random-start").disabled = !isHost;
 
   const openSeats = seats.filter((seat) => seat.kind === "open").length;
@@ -337,19 +339,6 @@ function renderLobby(state) {
     })
     .join("");
 }
-
-document.getElementById("player-count").addEventListener("change", (e) => {
-  const seats = (currentState && currentState.seats) || [];
-  if (!amHost() || !currentState || currentState.phase !== "lobby") return;
-  const count = Number(e.target.value);
-  const removed = seats.slice(count).filter((seat) => seat.kind === "human").map((seat) => seat.name);
-  if (removed.length && !window.confirm(ui("confirm_remove_players", { names: removed.join("、") }))) {
-    e.target.value = String(seats.length);
-    return;
-  }
-  e.target.blur();
-  sendSeatChange({ count });
-});
 
 async function sendSeatChange(payload) {
   const requestedId = gameId;
@@ -694,6 +683,10 @@ function renderOpponents(
 ) {
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
   const revealAll = !hideResultOverlay && (state.phase === "round_over" || state.phase === "match_over");
+
+  // Lets the stylesheet tighten the board for bigger tables.
+  const feltTable = document.getElementById("felt-table");
+  if (feltTable) feltTable.dataset.playerCount = String((state.players || []).length);
 
   const usedPositions = seatLayout(state);
   for (const pos of OTHER_SEAT_POSITIONS) {
@@ -1760,6 +1753,19 @@ async function pollLoop() {
 // Event Listeners
 document.getElementById("human-name").addEventListener("input", (e) => {
   e.target.dataset.userEdited = e.target.value.trim() ? "true" : "";
+});
+
+document.getElementById("player-count").addEventListener("change", (e) => {
+  const seats = (currentState && currentState.seats) || [];
+  if (!amHost() || !currentState || currentState.phase !== "lobby") return;
+  const count = Number(e.target.value);
+  const removed = seats.slice(count).filter((seat) => seat.kind === "human").map((seat) => seat.name);
+  if (removed.length && !window.confirm(ui("confirm_remove_players", { names: removed.join("、") }))) {
+    e.target.value = String(seats.length);
+    return;
+  }
+  e.target.blur();
+  sendSeatChange({ count });
 });
 
 document.getElementById("btn-start-match").onclick = async () => {

@@ -389,10 +389,14 @@ body {
 .table-top-row { gap: 14px; }
 .table-top-row > .seat-slot { flex: 1 1 0; max-width: 310px; min-width: 0; }
 .table-top-row > .seat-slot .seat-card { max-width: 100%; }
+/* Six players fill all three top seats: make them a little more compact. */
+.felt-table[data-player-count="6"] .table-top-row { gap: 10px; }
+.felt-table[data-player-count="6"] .table-top-row > .seat-slot { max-width: 260px; }
+.felt-table[data-player-count="6"] .table-top-row .seat-card { padding: 7px 9px; gap: 4px; }
 /* Seats and discard lanes the current number of players doesn't use. */
 .seat-slot.slot-unused, .felt-discard-zone.slot-unused { display: none; }
 .zone-top-row { display: flex; justify-content: center; gap: 10px; }
-.zone-top-row .zone-top { flex: 1 1 0; max-width: 260px; min-width: 0; }
+.zone-top-row .zone-top { flex: 1 1 0; max-width: 250px; min-width: 0; }
 
 /* Middle Row: Left Seat + Center Play/Discard Arena + Right Seat */
 .table-mid-row {
