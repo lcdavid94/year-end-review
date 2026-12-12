@@ -27,6 +27,16 @@
         "id": "cpu-3",
         "name": "赵总",
         "model": "nn_easy"
+      },
+      {
+        "id": "cpu-4",
+        "name": "钱姐",
+        "model": "nn_easy"
+      },
+      {
+        "id": "cpu-5",
+        "name": "孙主任",
+        "model": "nn_easy"
       }
     ]
   },
@@ -181,6 +191,10 @@
     "sanity_one_by_one": "逐张翻开（翻到内卷卡立即停止）",
     "sanity_all_at_once": "一次性翻开全部 N 张",
     "label_table_order": "座位与先手",
+    "label_player_count": "人数",
+    "player_count_option": "{n} 人",
+    "model_rule": "规则 AI（5–6 人局暂无神经网络 AI）",
+    "confirm_remove_players": "减少人数会把 {names} 移出牌桌，确定吗？",
     "opt_shuffle_seats": "随机打乱座位顺序",
     "opt_random_start": "随机决定第一局先手",
     "counter_title": "🧮 记牌器（场上剩余）",

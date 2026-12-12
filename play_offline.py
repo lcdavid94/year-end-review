@@ -22,6 +22,7 @@ import webbrowser
 from game_registry import GameRegistry
 from referee_runner import RefereeController
 from rl.nn_agent import MODELS_DIR, make_nn_agent_factory
+from rule_bot import with_rule_bot
 from server import make_server
 
 
@@ -75,7 +76,8 @@ def main() -> None:
             "Run `python rl/train_ppo.py` first to train the local PyTorch models."
         )
 
-    factory = make_nn_agent_factory(models_dir=MODELS_DIR, default_checkpoint=default_ckpt)
+    # The rule bot plays tables bigger than the neural network supports (5-6 players).
+    factory = with_rule_bot(make_nn_agent_factory(models_dir=MODELS_DIR, default_checkpoint=default_ckpt))
     registry = GameRegistry(
         lambda session: RefereeController(
             agent_factory=factory,

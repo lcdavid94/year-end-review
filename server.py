@@ -10,7 +10,7 @@ from the `X-Seat-Token` header (issued when creating or joining a game), never f
                                        -> {"game_id", "token", "player_id"}
 - GET  /api/games/<id>/state           the caller's own view (+ "seats", "me"); without a seat: a "join" view
 - POST /api/games/<id>/join            {"name"} take the first open seat (lobby only) -> {"token", "player_id"}
-- POST /api/games/<id>/seats           host only, lobby only: {"index", "kind"?, "name"?, "model"?}
+- POST /api/games/<id>/seats           host only, lobby only: {"index", "kind"?, "name"?, "model"?} or {"count"} (3-6 players)
 - POST /api/games/<id>/fill-ai         host only, lobby only: put an AI in every seat still open
 - POST /api/games/<id>/reissue         host only, any time: {"index"} revoke a friend's token so the next
                                        visitor to join takes that seat over (same player, same cards)
@@ -192,7 +192,10 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                     return
                 session.submit({"type": "human_move", "player_id": player_id, "payload": body})
             elif action == "seats":
-                session.configure_seat(body.get("index"), body.get("kind"), body.get("name"), body.get("model"))
+                if "count" in body:
+                    session.set_player_count(body.get("count"))
+                else:
+                    session.configure_seat(body.get("index"), body.get("kind"), body.get("name"), body.get("model"))
             elif action == "fill-ai":
                 session.fill_open_seats_with_ai()
             elif action == "reissue":

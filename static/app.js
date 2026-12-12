@@ -7,6 +7,7 @@ let lastSeenSessionId = null;
 let lastSeenVersion = -1;
 let lastSeenViewerId = null;
 let pendingSubmission = false;
+const NN_MAX_SEATS = 4; // tables bigger than this play their AI seats with the rule bot (engine.NN_MAX_SEATS)
 let submitSafetyTimer = null;
 
 // Theme / localization state (loaded once from /api/config)
@@ -186,6 +187,10 @@ function applyThemeStaticUI(force = false) {
   setText("opt-sanity-one", ui("sanity_one_by_one"));
   setText("opt-sanity-all", ui("sanity_all_at_once"));
   setText("label-table-order", ui("label_table_order"));
+  setText("label-player-count", ui("label_player_count"));
+  document.querySelectorAll("#player-count option").forEach((o) => {
+    o.textContent = ui("player_count_option", { n: o.value });
+  });
   setText("opt-shuffle-seats", ui("opt_shuffle_seats"));
   setText("opt-random-start", ui("opt_random_start"));
   setText("section-cpus", ui("section_cpus"));
@@ -259,6 +264,9 @@ function renderLobby(state) {
   if (nameInput) nameInput.disabled = !isHost;
   document.getElementById("sanity-mode").disabled = !isHost;
   document.getElementById("shuffle-seats").disabled = !isHost;
+  const countSelect = document.getElementById("player-count");
+  countSelect.disabled = !isHost;
+  if (document.activeElement !== countSelect) countSelect.value = String(seats.length);
   document.getElementById("random-start").disabled = !isHost;
 
   const openSeats = seats.filter((seat) => seat.kind === "open").length;
@@ -281,6 +289,8 @@ function renderLobby(state) {
     { value: "nn_hard", label: ui("model_nn_hard") },
   ];
   const dis = isHost ? "" : "disabled";
+  // The neural-network AIs only know four seats; bigger tables play every AI seat with the rule bot.
+  const ruleOnly = seats.length > NN_MAX_SEATS;
 
   container.innerHTML = seats
     .map((seat) => {
@@ -313,7 +323,11 @@ function renderLobby(state) {
           </div>
           <div class="form-group">
             <label>${escapeHtml(ui("label_cpu_model"))}</label>
-            <select class="seat-model" ${dis}>${modelOpts}</select>
+            ${
+              ruleOnly
+                ? `<div class="seat-status">${escapeHtml(ui("model_rule"))}</div>`
+                : `<select class="seat-model" ${dis}>${modelOpts}</select>`
+            }
           </div>`;
       } else if (seat.kind === "open") {
         bodyHtml = `<div class="seat-status">${escapeHtml(ui("seat_waiting_friend"))}</div>`;
@@ -329,6 +343,19 @@ function renderLobby(state) {
     })
     .join("");
 }
+
+document.getElementById("player-count").addEventListener("change", (e) => {
+  const seats = (currentState && currentState.seats) || [];
+  if (!amHost() || !currentState || currentState.phase !== "lobby") return;
+  const count = Number(e.target.value);
+  const removed = seats.slice(count).filter((seat) => seat.kind === "human").map((seat) => seat.name);
+  if (removed.length && !window.confirm(ui("confirm_remove_players", { names: removed.join("、") }))) {
+    e.target.value = String(seats.length);
+    return;
+  }
+  e.target.blur();
+  sendSeatChange({ count });
+});
 
 async function sendSeatChange(payload) {
   const requestedId = gameId;
@@ -542,8 +569,20 @@ function animateCardFlight(fromEl, toEl, cardInfo = null, hideTargetDuringFlight
 }
 
 // Seats are laid out relative to the viewer: you at the bottom ("self"), then the other players
-// clockwise in turn order (left, top, right).
-const OTHER_SEAT_POSITIONS = ["left", "top", "right"];
+// clockwise in turn order, starting on your left. Which slots are used depends on the table size.
+const OTHER_SEAT_POSITIONS = ["left", "top-left", "top", "top-right", "right"];
+const SEAT_LAYOUTS = {
+  1: ["top"],
+  2: ["left", "right"],
+  3: ["left", "top", "right"],
+  4: ["left", "top-left", "top-right", "right"],
+  5: ["left", "top-left", "top", "top-right", "right"],
+};
+
+function seatLayout(state = currentState) {
+  const others = Math.max(0, ((state && state.players) || []).length - 1);
+  return SEAT_LAYOUTS[others] || SEAT_LAYOUTS[3];
+}
 
 function viewerIdOf(state = currentState) {
   return (state && state.viewer_id) || "human";
@@ -555,7 +594,7 @@ function seatPosition(playerId, state = currentState) {
   if (idx < 0) return null;
   const me = Math.max(0, players.findIndex((p) => p.id === viewerIdOf(state)));
   const rel = (idx - me + players.length) % players.length;
-  return rel === 0 ? "self" : OTHER_SEAT_POSITIONS[rel - 1] || null;
+  return rel === 0 ? "self" : seatLayout(state)[rel - 1] || null;
 }
 
 function isViewer(playerId, state = currentState) {
@@ -662,12 +701,18 @@ function renderOpponents(
   const prevMap = Object.fromEntries(((prev && prev.players) || []).map((p) => [p.id, p]));
   const revealAll = !hideResultOverlay && (state.phase === "round_over" || state.phase === "match_over");
 
+  const usedPositions = seatLayout(state);
   for (const pos of OTHER_SEAT_POSITIONS) {
     const slot = document.getElementById(`seat-${pos}`);
     if (!slot) continue;
+    const unused = !usedPositions.includes(pos);
+    slot.classList.toggle("slot-unused", unused);
+    const lane = document.getElementById(`discard-lane-${pos}`);
+    if (lane) lane.classList.toggle("slot-unused", unused);
     const p = (state.players || []).find((x) => seatPosition(x.id, state) === pos);
     if (!p) {
       slot.innerHTML = "";
+      if (lane) lane.innerHTML = "";
       continue;
     }
 
@@ -1316,7 +1361,7 @@ function renderHumanArea(
 
 // While a card that needs a target is selected, the valid targets' seat boxes (your own info bar for
 // yourself) are clickable and do the same as the matching target button.
-const TARGET_SEAT_IDS = ["seat-left", "seat-top", "seat-right", "human-meta"];
+const TARGET_SEAT_IDS = [...OTHER_SEAT_POSITIONS.map((pos) => `seat-${pos}`), "human-meta"];
 
 function targetSeatElement(playerId, state) {
   if (isViewer(playerId, state)) return document.getElementById("human-meta");

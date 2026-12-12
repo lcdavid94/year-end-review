@@ -1,6 +1,8 @@
 # 《年终述职》（Year-End Review）— 27-Card Workplace Deduction Game
 
-A browser card game for 4 seats: play alone against 3 local PyTorch neural-network CPU opponents, or invite friends to take some of the seats. Zero API keys, zero cloud dependencies.
+A browser card game for 3–6 seats: play alone against local AI opponents, or invite friends to take some of the seats. Zero API keys, zero cloud dependencies.
+
+AI seats use local PyTorch neural networks (easy / medium / hard) at 3–4 player tables. The networks only know four seats, so 5–6 player tables play every AI seat with a simpler rule-based bot.
 
 > 📖 **背景故事与完整中文规则**：参见 [RULES_ZH.md](RULES_ZH.md)
 
@@ -12,7 +14,7 @@ python play_offline.py
 
 This starts the local web server and background referee at `http://127.0.0.1:8765` and opens your browser automatically. Use `--no-browser` to skip auto-opening.
 
-Seats 2–4 start open for friends. To play solo, press **用 AI 补满空位** (fill empty seats with AI), then **开始述职**.
+Pick the number of players (人数, 4 by default) in the lobby; every seat but yours starts open for friends. To play solo, press **用 AI 补满空位** (fill empty seats with AI), then **开始述职**.
 
 Each browser tab gets its own game, identified by `?game=<id>` in the URL (reload or bookmark it to keep playing the same game). Several games can run at once; games idle for 6 hours are cleaned up when room is needed (`--max-games`, default 64).
 
@@ -28,7 +30,7 @@ Whoever runs the server is the **host**. Friends join through an invite link; th
    python play_offline.py --public-url https://<your-tunnel-address>
    ```
    (Alternatively, open the game yourself through the tunnel address; invite links then use it automatically.)
-3. **In the lobby**, seats 2–4 start open: copy the **invite link** and send it. Each friend enters a name and takes the first open seat. Put an AI in any seat you won't fill (per seat, or **用 AI 补满空位** for all remaining ones); you can't start while a seat is still open.
+3. **In the lobby**, pick the number of players; every seat but yours starts open: copy the **invite link** and send it. Each friend enters a name and takes the first open seat. Put an AI in any seat you won't fill (per seat, or **用 AI 补满空位** for all remaining ones); you can't start while a seat is still open.
 4. **Only the host** changes seats, starts matches, deals the next round, and returns everyone to the lobby.
 
 Things to know:

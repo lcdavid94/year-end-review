@@ -10,8 +10,9 @@ Guarantees:
 - `committed_state` is updated ONLY on `commit=True` (never overwritten by animation previews).
 - Synchronous human-move validation under the lock so HTTP POST /api/move returns 400 immediately
   on illegal moves without blocking on CPU animations.
-- Seats (online play): engine.SEAT_COUNT seats in turn order; seat 0 is the host, the others start open
-  for friends to join, and the host can put an AI in any of them. Each human seat owns a
+- Seats (online play): engine.MIN_SEATS..MAX_SEATS seats (DEFAULT_SEATS to start, the host picks the
+  count) in turn order; seat 0 is the host, the others start open for friends to join, and the host can
+  put an AI in any of them. Tables bigger than engine.NN_MAX_SEATS play their AI seats with the rule bot. Each human seat owns a
   secret token; the HTTP layer resolves the caller's player id from that token only. Seats can be
   configured and joined only in the lobby, and are locked from the moment a match start is accepted
   (`begin_match`) until the table returns to the lobby, so the running match and the seats always agree.
@@ -82,10 +83,8 @@ class GameSession:
             }
         ]
         self._last_seen["p1"] = self.clock()
-        for i in range(2, engine.SEAT_COUNT + 1):
-            self.seats.append(
-                {"id": f"p{i}", "kind": "open", "name": "", "model": None, "token": None, "reclaimable": False}
-            )
+        for _ in range(engine.DEFAULT_SEATS - 1):
+            self.seats.append(self._open_seat(len(self.seats)))
 
         self.publish_lobby(theme_id=theme_id)
 
@@ -173,6 +172,23 @@ class GameSession:
     def _require_lobby(self) -> None:
         if self.view.get("phase") != "lobby" or self._seats_locked:
             raise SeatError("Seats can only be changed in the lobby, before the match starts.")
+
+    @staticmethod
+    def _open_seat(index: int) -> dict[str, Any]:
+        return {"id": f"p{index + 1}", "kind": "open", "name": "", "model": None, "token": None, "reclaimable": False}
+
+    def set_player_count(self, count: Any) -> None:
+        """Host-only (enforced by the caller): grow or shrink the table. New seats start open; removing a
+        seat removes whoever sat there (a friend's token stops working)."""
+        with self.lock:
+            self._require_lobby()
+            if isinstance(count, bool) or not isinstance(count, int) or not engine.MIN_SEATS <= count <= engine.MAX_SEATS:
+                raise SeatError(f"A table has {engine.MIN_SEATS}-{engine.MAX_SEATS} players.")
+            while len(self.seats) > count:
+                self._last_seen.pop(self.seats.pop()["id"], None)
+            while len(self.seats) < count:
+                self.seats.append(self._open_seat(len(self.seats)))
+            self._bump_lobby()
 
     def _fallback_name(self, index: int) -> str:
         return themes.t(self.theme_id, "default_player_name", n=index + 1)
@@ -308,13 +324,20 @@ class GameSession:
             waiting = [i + 1 for i, s in enumerate(self.seats) if s["kind"] == "open"]
             if waiting:
                 raise SeatError(f"Waiting for players to join seat(s) {', '.join(map(str, waiting))}.")
+            # The neural network only knows four seats; bigger tables play every AI seat with the rule bot.
+            rule_only = len(self.seats) > engine.NN_MAX_SEATS
             return {
                 "theme": theme,
                 "sanity_check_stop_on_insane": bool(sanity_check_stop_on_insane),
                 "shuffle_seats": bool(shuffle_seats),
                 "random_start": bool(random_start),
                 "seats": [
-                    {"id": s["id"], "name": s["name"], "is_human": s["kind"] == "human", "model": s["model"]}
+                    {
+                        "id": s["id"],
+                        "name": s["name"],
+                        "is_human": s["kind"] == "human",
+                        "model": "rule" if rule_only and s["kind"] == "ai" else s["model"],
+                    }
                     for s in self.seats
                 ],
             }

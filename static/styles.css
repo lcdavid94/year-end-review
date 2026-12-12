@@ -385,6 +385,14 @@ body {
 }
 
 .seat-top { display: flex; justify-content: center; }
+/* Up to three seats share the top row; they shrink rather than wrap so the seating order stays readable. */
+.table-top-row { gap: 14px; }
+.table-top-row > .seat-slot { flex: 1 1 0; max-width: 310px; min-width: 0; }
+.table-top-row > .seat-slot .seat-card { max-width: 100%; }
+/* Seats and discard lanes the current number of players doesn't use. */
+.seat-slot.slot-unused, .felt-discard-zone.slot-unused { display: none; }
+.zone-top-row { display: flex; justify-content: center; gap: 10px; }
+.zone-top-row .zone-top { flex: 1 1 0; max-width: 260px; min-width: 0; }
 
 /* Middle Row: Left Seat + Center Play/Discard Arena + Right Seat */
 .table-mid-row {

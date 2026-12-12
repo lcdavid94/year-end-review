@@ -24,7 +24,7 @@ from game_session import GameSession
 import presentation
 import themes
 
-SUPPORTED_MODELS = {"nn_easy", "nn_medium", "nn_hard"}
+SUPPORTED_MODELS = {"nn_easy", "nn_medium", "nn_hard", "rule"}
 
 AgentCallable = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 AgentFactory = Callable[[str, str], AgentCallable]

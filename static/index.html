@@ -68,6 +68,15 @@
             </select>
           </div>
           <div class="form-group">
+            <label for="player-count" id="label-player-count">人数</label>
+            <select id="player-count">
+              <option value="3">3 人</option>
+              <option value="4" selected>4 人</option>
+              <option value="5">5 人</option>
+              <option value="6">6 人</option>
+            </select>
+          </div>
+          <div class="form-group">
             <span class="form-group-label" id="label-table-order">座位与先手</span>
             <label class="check-option"><input type="checkbox" id="shuffle-seats" checked /> <span id="opt-shuffle-seats">随机打乱座位顺序</span></label>
             <label class="check-option"><input type="checkbox" id="random-start" checked /> <span id="opt-random-start">随机决定第一局先手</span></label>
@@ -96,17 +105,23 @@
           <!-- TOP-RIGHT CORNER ACTIONS (visible on round_over / match_over) -->
           <div id="table-corner-actions" class="table-corner-actions hidden"></div>
 
-          <!-- TOP ROW: TOP SEAT (2nd player after you in turn order) -->
+          <!-- TOP ROW: up to three seats (which ones are used depends on the number of players) -->
           <div class="table-top-row">
+            <div class="seat-slot seat-top seat-top-left" id="seat-top-left"></div>
             <div class="seat-slot seat-top" id="seat-top"></div>
+            <div class="seat-slot seat-top seat-top-right" id="seat-top-right"></div>
           </div>
 
-          <!-- MIDDLE ROW: LEFT SEAT (next player) + CENTER DECK & DISCARD ARENA + RIGHT SEAT (3rd player) -->
+          <!-- MIDDLE ROW: LEFT SEAT (next player) + CENTER DECK & DISCARD ARENA + RIGHT SEAT (player before you) -->
           <div class="table-mid-row">
             <div class="seat-slot seat-left" id="seat-left"></div>
 
             <div class="felt-center">
-              <div class="felt-discard-zone zone-top" id="discard-lane-top"></div>
+              <div class="zone-top-row">
+                <div class="felt-discard-zone zone-top" id="discard-lane-top-left"></div>
+                <div class="felt-discard-zone zone-top" id="discard-lane-top"></div>
+                <div class="felt-discard-zone zone-top" id="discard-lane-top-right"></div>
+              </div>
 
               <div class="felt-center-mid">
                 <div class="felt-discard-zone zone-left" id="discard-lane-left"></div>

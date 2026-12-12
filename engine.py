@@ -123,7 +123,10 @@ def build_deck(rng: random.Random, theme_id: str | None = None) -> tuple[list[st
     return cards, set_aside
 
 
-SEAT_COUNT = 4  # The RL observation encoder is built for exactly four seats.
+MIN_SEATS = 3
+MAX_SEATS = 6
+DEFAULT_SEATS = 4
+NN_MAX_SEATS = 4  # The RL observation encoder covers at most four seats; bigger tables use the rule bot.
 
 
 def _new_player(pid: str, name: str, is_human: bool, model: str) -> dict[str, Any]:
@@ -146,7 +149,7 @@ def _new_player(pid: str, name: str, is_human: bool, model: str) -> dict[str, An
 def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, Any]:
     """Create a match.
 
-    `config["seats"]` (online play): exactly SEAT_COUNT entries of {id, name, is_human, model}, in turn
+    `config["seats"]` (online play): MIN_SEATS..MAX_SEATS entries of {id, name, is_human, model}, in turn
     order. Without it: the single-player layout, one human ("human") plus `config["cpus"]`.
 
     `config["shuffle_seats"]` shuffles the turn order; `config["random_start"]` picks a random first
@@ -161,9 +164,9 @@ def create_match(config: dict[str, Any], seed: int | None = None) -> dict[str, A
     seats_cfg = config.get("seats")
     players: list[dict[str, Any]] = []
     if seats_cfg:
-        if len(seats_cfg) != SEAT_COUNT:
-            raise ValueError(f"A match needs exactly {SEAT_COUNT} seats, got {len(seats_cfg)}.")
-        if len({s["id"] for s in seats_cfg}) != SEAT_COUNT:
+        if not MIN_SEATS <= len(seats_cfg) <= MAX_SEATS:
+            raise ValueError(f"A match needs {MIN_SEATS}-{MAX_SEATS} seats, got {len(seats_cfg)}.")
+        if len({s["id"] for s in seats_cfg}) != len(seats_cfg):
             raise ValueError("Seat ids must be unique.")
         for s in seats_cfg:
             is_human = bool(s.get("is_human"))
