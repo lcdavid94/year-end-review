@@ -12,6 +12,7 @@ from typing import Any, Callable
 import engine
 from rl import rule_policy
 from rl.encoding import (
+    TABLE_SIZES,
     action_idx_to_move,
     choose_tillinghast_redistribution,
     encode_observation,
@@ -56,20 +57,48 @@ class YearEndReviewEnv:
     """
     In-memory multi-round match environment for self-play PPO training.
 
-    All 4 seats share the same engine state; at each decision point for `current_player_id`:
+    Each match picks a table size from `table_sizes` (weighted by `size_weights`, uniform by default) and, with
+    `random_seating`, a shuffled seat order and a random first player, so a model practises every table size
+    and position. Seats are "p1".."pN" (`player_ids`, set on every reset).
+
+    All seats share the same engine state; at each decision point for `current_player_id`:
     - `awaiting_tillinghast_redistribute` is resolved automatically via choose_tillinghast_redistribution().
     - `round_over` automatically starts the next round until `match_over`.
     - Tracks per-player rewards across rounds and final match outcome.
     """
 
-    def __init__(self, *, seed: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        seed: int | None = None,
+        table_sizes: tuple[int, ...] = TABLE_SIZES,
+        size_weights: tuple[float, ...] | None = None,
+        random_seating: bool = True,
+    ) -> None:
+        if not table_sizes or any(n not in TABLE_SIZES for n in table_sizes):
+            raise ValueError(f"table_sizes must be drawn from {TABLE_SIZES}, got {table_sizes}")
+        if size_weights is not None and len(size_weights) != len(table_sizes):
+            raise ValueError("size_weights needs one weight per table size")
         self.rng = random.Random(seed)
+        self.table_sizes = tuple(table_sizes)
+        self.size_weights = tuple(size_weights) if size_weights is not None else None
+        self.random_seating = random_seating
         self.state: dict[str, Any] = {}
-        self.player_ids: list[str] = ["human", "cpu-1", "cpu-2", "cpu-3"]
+        self.player_ids: list[str] = []
 
-    def reset(self, *, seed: int | None = None) -> dict[str, Any]:
+    def reset(self, *, seed: int | None = None, table_size: int | None = None) -> dict[str, Any]:
+        """Start a new match. `table_size` overrides the random pick (e.g. for per-size evaluation)."""
         s = seed if seed is not None else self.rng.randint(0, 10**9)
-        self.state = engine.create_match({"theme": "zh"}, seed=s)
+        # Its own random stream: drawing from random.Random(s) would share the start of the deck shuffle's
+        # stream (create_match seeds the deck with the same s), tying the dealt cards to the table size.
+        pick = random.Random(f"table-size:{s}")
+        n = table_size or pick.choices(self.table_sizes, weights=self.size_weights)[0]
+        seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "rl"} for i in range(1, n + 1)]
+        self.state = engine.create_match(
+            {"theme": "zh", "seats": seats, "shuffle_seats": self.random_seating, "random_start": self.random_seating},
+            seed=s,
+        )
+        self.player_ids = [seat["id"] for seat in seats]
         self._advance_auto()
         return self.state
 

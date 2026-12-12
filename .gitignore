@@ -1,6 +1,9 @@
 # Runtime game state
 state/
 
+# Trial training runs (python rl/train_ppo.py --save-dir runs/<name>); models/ holds the shipped checkpoints
+runs/
+
 # Python bytecode & caches
 __pycache__/
 *.py[cod]

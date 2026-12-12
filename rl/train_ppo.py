@@ -5,11 +5,14 @@ Self-Play PPO Trainer for 《年终述职》 (Year-End Review 27-card game).
 Features:
 - Trains PolicyValueMLP via clipped PPO + GAE + entropy regularization.
 - Uses an opponent pool (latest self + past checkpoints + heuristic bot) to prevent cycling.
-- Automatically saves Easy / Medium / Hard difficulty checkpoints under models/.
-- Prints live win-rate benchmarks vs. Random-Legal and Heuristic baselines.
+- Practises every table size (3-6 players by default) with shuffled seating, so one model plays them all.
+- Automatically saves Easy / Medium / Hard difficulty checkpoints (under models/ unless --save-dir is given).
+- Prints live win-rate benchmarks vs. Random-Legal and Heuristic (rule bot) baselines for each table size.
 
 Usage:
     python rl/train_ppo.py --iterations 120 --steps-per-iter 4096
+    python rl/train_ppo.py --save-dir runs/try1 --table-sizes 3 4 5 6 --size-weights 1 1 2 2
+    (runs/ is git-ignored, so trial runs never touch models/ or show up as changes)
 """
 
 from __future__ import annotations
@@ -31,23 +34,28 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-from rl.encoding import NUM_ACTIONS, OBS_DIM
+from rl.encoding import NUM_ACTIONS, OBS_DIM, TABLE_SIZES
 from rl.env import YearEndReviewEnv, heuristic_policy, random_legal_policy
 from rl.model import PolicyValueMLP
+
+
+LEARNER_ID = "p1"  # the evaluated model's seat (seating is shuffled, so it isn't always first)
 
 
 def evaluate_win_rate(
     model: PolicyValueMLP,
     opponent_kind: str,
     *,
+    table_size: int = 4,
     num_matches: int = 80,
     seed: int = 1234,
     device: torch.device | str = "cpu",
 ) -> float:
-    """Evaluate model (playing seat 0) against 3 opponents of `opponent_kind` ('random' or 'heuristic')."""
+    """Match-win share of `model` (one seat, greedy) against table_size - 1 opponents of `opponent_kind`
+    ('random' or 'heuristic'). Shared wins count fractionally; the fair share is 1 / table_size."""
     model.eval()
     rng = random.Random(seed)
-    env = YearEndReviewEnv(seed=seed)
+    env = YearEndReviewEnv(seed=seed, table_sizes=(table_size,))
     wins = 0.0
 
     for _ in range(num_matches):
@@ -56,7 +64,7 @@ def evaluate_win_rate(
         while not done:
             pid = env.current_player_id()
             obs, mask = env.observe(pid)
-            if pid == "human":
+            if pid == LEARNER_ID:
                 act, _, _ = model.act(obs, mask, device=device, greedy=True)
             elif opponent_kind == "heuristic":
                 act = heuristic_policy(obs, mask, env.state, pid, rng=rng)
@@ -64,9 +72,35 @@ def evaluate_win_rate(
                 act = random_legal_policy(obs, mask, env.state, pid, rng=rng)
             done, _ = env.step(act)
         winners = (env.state.get("match_winner") or {}).get("ids") or []
-        if "human" in winners:
+        if LEARNER_ID in winners:
             wins += 1.0 / len(winners)
     return wins / max(1, num_matches)
+
+
+def evaluate_by_table_size(
+    model: PolicyValueMLP,
+    *,
+    table_sizes: tuple[int, ...] = TABLE_SIZES,
+    num_matches: int = 40,
+    seed: int = 1234,
+    device: torch.device | str = "cpu",
+) -> dict[int, dict[str, float]]:
+    """{table_size: {"random": win share, "heuristic": win share}} for every table size."""
+    return {
+        n: {
+            kind: evaluate_win_rate(model, kind, table_size=n, num_matches=num_matches, seed=seed + 7 * n + k, device=device)
+            for k, kind in enumerate(("random", "heuristic"))
+        }
+        for n in table_sizes
+    }
+
+
+def format_eval(results: dict[int, dict[str, float]]) -> str:
+    """One line per table size, e.g. '  4p (fair 25%): vs random  61.0% | vs rule bot  31.0%'."""
+    return "\n".join(
+        f"      {n}p (fair {100 / n:4.1f}%): vs random {r['random'] * 100:5.1f}% | vs rule bot {r['heuristic'] * 100:5.1f}%"
+        for n, r in results.items()
+    )
 
 
 def collect_rollout(
@@ -78,10 +112,12 @@ def collect_rollout(
     gae_lambda: float,
     rng: random.Random,
     infer_device: torch.device,
+    table_sizes: tuple[int, ...] = TABLE_SIZES,
+    size_weights: tuple[float, ...] | None = None,
 ) -> dict[str, np.ndarray]:
     """Collect self-play trajectories for the learning seat(s) with GAE advantages."""
     model.eval()
-    env = YearEndReviewEnv(seed=rng.randint(0, 10**9))
+    env = YearEndReviewEnv(seed=rng.randint(0, 10**9), table_sizes=table_sizes, size_weights=size_weights)
 
     obs_buf: list[list[float]] = []
     mask_buf: list[list[bool]] = []
@@ -93,7 +129,7 @@ def collect_rollout(
     while len(obs_buf) < min_steps:
         env.reset(seed=rng.randint(0, 10**9))
         # Assign each seat a controller:
-        # 50% pure self-play (all 4 seats learn), 50% mixed league (seat 0 learns vs pool/heuristic/random)
+        # 50% pure self-play (every seat learns), 50% mixed league (one seat learns vs pool/heuristic/random)
         pure_self_play = rng.random() < 0.5
         seat_controllers: dict[str, Any] = {}
         learning_seats: set[str] = set()
@@ -252,6 +288,9 @@ def train(
     seed: int = 42,
     save_dir: Path = ROOT_DIR / "models",
     eval_every: int = 10,
+    table_sizes: tuple[int, ...] = TABLE_SIZES,
+    size_weights: tuple[float, ...] | None = None,
+    eval_matches: int = 40,
 ) -> Path:
     rng = random.Random(seed)
     np.random.seed(seed)
@@ -282,6 +321,8 @@ def train(
             gae_lambda=gae_lambda,
             rng=rng,
             infer_device=infer_device,
+            table_sizes=table_sizes,
+            size_weights=size_weights,
         )
 
         metrics = ppo_update(model, optimizer, batch, train_device=train_device)
@@ -295,20 +336,21 @@ def train(
 
         if it == easy_iter:
             model.save(save_dir / "ppo_easy.pt", {"iteration": it, "difficulty": "easy"})
-            print(f"[PPO] Saved models/ppo_easy.pt at iter {it}", flush=True)
+            print(f"[PPO] Saved {save_dir / 'ppo_easy.pt'} at iter {it}", flush=True)
         if it == med_iter:
             model.save(save_dir / "ppo_medium.pt", {"iteration": it, "difficulty": "medium"})
-            print(f"[PPO] Saved models/ppo_medium.pt at iter {it}", flush=True)
+            print(f"[PPO] Saved {save_dir / 'ppo_medium.pt'} at iter {it}", flush=True)
 
         if it == 1 or it % eval_every == 0 or it == iterations:
             eval_cpu = copy.deepcopy(model).to(infer_device)
-            wr_rand = evaluate_win_rate(eval_cpu, "random", num_matches=60, seed=100 + it, device=infer_device)
-            wr_heur = evaluate_win_rate(eval_cpu, "heuristic", num_matches=60, seed=200 + it, device=infer_device)
+            results = evaluate_by_table_size(
+                eval_cpu, table_sizes=table_sizes, num_matches=eval_matches, seed=100 + it, device=infer_device
+            )
             elapsed = time.time() - t0
             print(
-                f"[PPO] Iter {it:3d}/{iterations} ({elapsed:5.1f}s) | steps={len(batch['act'])} | "
-                f"pi={metrics['pi_loss']:+.4f} vf={metrics['vf_loss']:.4f} ent={metrics['entropy']:.3f} | "
-                f"WR vs Random={wr_rand*100:5.1f}% | WR vs Heuristic={wr_heur*100:5.1f}%",
+                f"[PPO] Iter {it:3d}/{iterations} ({elapsed:6.1f}s) | steps={len(batch['act'])} | "
+                f"pi={metrics['pi_loss']:+.4f} vf={metrics['vf_loss']:.4f} ent={metrics['entropy']:.3f}\n"
+                f"{format_eval(results)}",
                 flush=True,
             )
 
@@ -326,7 +368,16 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-every", type=int, default=10)
+    parser.add_argument("--eval-matches", type=int, default=40, help="Evaluation matches per table size and opponent")
+    parser.add_argument("--save-dir", type=Path, default=ROOT_DIR / "models",
+                        help="Where to write ppo_easy/medium/hard.pt (default: models/, which the game uses)")
+    parser.add_argument("--table-sizes", type=int, nargs="+", default=list(TABLE_SIZES),
+                        help="Table sizes to practise and evaluate (default: 3 4 5 6)")
+    parser.add_argument("--size-weights", type=float, nargs="+", default=None,
+                        help="Relative share of practice games per table size (default: equal)")
     args = parser.parse_args()
+    if args.size_weights is not None and len(args.size_weights) != len(args.table_sizes):
+        parser.error("--size-weights needs one weight per --table-sizes entry")
 
     train(
         iterations=args.iterations,
@@ -334,7 +385,11 @@ def main() -> None:
         hidden_dim=args.hidden_dim,
         lr=args.lr,
         seed=args.seed,
+        save_dir=args.save_dir,
         eval_every=args.eval_every,
+        table_sizes=tuple(args.table_sizes),
+        size_weights=tuple(args.size_weights) if args.size_weights else None,
+        eval_matches=args.eval_matches,
     )
 
 

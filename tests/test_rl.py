@@ -7,11 +7,16 @@ import unittest
 
 import engine
 from rl.encoding import (
+    CURRENT,
+    LEGACY,
     NUM_ACTIONS,
+    NUM_CARDS,
     OBS_DIM,
+    TABLE_SIZES,
     action_idx_to_move,
     choose_tillinghast_redistribution,
     encode_observation,
+    layout_for_dims,
     legal_action_mask,
 )
 from rl import rule_policy
@@ -58,7 +63,7 @@ class TestRLEncodingAndEnv(unittest.TestCase):
 
     def test_heuristic_beats_random_over_matches(self) -> None:
         rng = random.Random(77)
-        env = YearEndReviewEnv(seed=77)
+        env = YearEndReviewEnv(seed=77, table_sizes=(4,))
         wins = 0
         total = 40
         for i in range(total):
@@ -67,13 +72,13 @@ class TestRLEncodingAndEnv(unittest.TestCase):
             while not done:
                 pid = env.current_player_id()
                 obs, mask = env.observe(pid)
-                if pid == "human":
+                if pid == "p1":
                     act = heuristic_policy(obs, mask, env.state, pid, rng=rng)
                 else:
                     act = random_legal_policy(obs, mask, env.state, pid, rng=rng)
                 done, _ = env.step(act)
             winners = (env.state.get("match_winner") or {}).get("ids") or []
-            if "human" in winners:
+            if "p1" in winners:
                 wins += 1
         # 4-player random baseline is 25%; heuristic should clearly beat it
         self.assertGreater(wins / total, 0.35)
@@ -141,14 +146,113 @@ class TestRLEncodingAndEnv(unittest.TestCase):
         notes = state["players"][0]["private_notes"]
         self.assertEqual(notes[-1]["cards"][0]["player_id"], "cpu-2")
 
-        obs = encode_observation(state, "human")
-        priv_block = obs[-3 * NUM_CARDS :]
-        opp1_vec = priv_block[0:NUM_CARDS]
-        opp2_vec = priv_block[NUM_CARDS : 2 * NUM_CARDS]
-        opp3_vec = priv_block[2 * NUM_CARDS : 3 * NUM_CARDS]
-        self.assertEqual(sum(opp1_vec), 0.0)
-        self.assertEqual(opp2_vec[CARD_TO_IDX["cthulhu"]], 1.0)
-        self.assertEqual(sum(opp3_vec), 0.0)
+        for layout in (CURRENT, LEGACY):
+            obs = encode_observation(state, "human", layout)
+            opponents = layout.max_seats - 1
+            priv_block = obs[-opponents * NUM_CARDS :]
+            vecs = [priv_block[k * NUM_CARDS : (k + 1) * NUM_CARDS] for k in range(opponents)]
+            self.assertEqual(vecs[1][CARD_TO_IDX["cthulhu"]], 1.0)  # opponent 2 seats away = cpu-2
+            self.assertEqual(sum(vecs[1]), 1.0)
+            # Nothing known about anyone else, and nothing in the empty seats of the 6-seat layout.
+            self.assertTrue(all(sum(v) == 0.0 for k, v in enumerate(vecs) if k != 1))
+
+
+class TestVariableTableSizes(unittest.TestCase):
+    def test_layouts_have_the_expected_shapes(self) -> None:
+        self.assertEqual((LEGACY.obs_dim, LEGACY.num_actions), (220, 146))  # the original checkpoints
+        self.assertEqual((CURRENT.max_seats, CURRENT.obs_dim, CURRENT.num_actions), (6, OBS_DIM, NUM_ACTIONS))
+        self.assertIs(layout_for_dims(220, 146), LEGACY)
+        self.assertIs(layout_for_dims(OBS_DIM, NUM_ACTIONS), CURRENT)
+        with self.assertRaises(ValueError):
+            layout_for_dims(100, 10)
+        # Targets reach 5 seats away; the legacy table stops at 3.
+        self.assertIn(("play", "the_boxer", "sane", 5, None), CURRENT.action_to_idx)
+        self.assertNotIn(("play", "the_boxer", "sane", 4, None), LEGACY.action_to_idx)
+
+    def test_observation_marks_used_seats_and_table_size(self) -> None:
+        for n in TABLE_SIZES:
+            seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "rl"} for i in range(1, n + 1)]
+            state = engine.create_match({"seats": seats}, seed=n)
+            obs = encode_observation(state, "p1")
+            block = CURRENT.seat_fields + NUM_CARDS
+            in_use = [obs[19 + k * block] for k in range(CURRENT.max_seats)]
+            self.assertEqual(in_use, [1.0] * n + [0.0] * (CURRENT.max_seats - n))
+            size_onehot = obs[19 + CURRENT.max_seats * block + 5 : 19 + CURRENT.max_seats * block + 5 + len(TABLE_SIZES)]
+            self.assertEqual(size_onehot, [1.0 if size == n else 0.0 for size in TABLE_SIZES])
+
+    def test_env_plays_every_table_size_with_shuffled_seating(self) -> None:
+        env = YearEndReviewEnv(seed=3)
+        sizes, starters = set(), set()
+        rng = random.Random(3)
+        for i in range(40):
+            env.reset(seed=700 + i)
+            n = len(env.state["players"])
+            sizes.add(n)
+            self.assertEqual(sorted(env.player_ids), sorted(p["id"] for p in env.state["players"]))
+            starters.add(env.current_player_id())
+            obs, mask = env.observe()
+            self.assertEqual((len(obs), len(mask)), (OBS_DIM, NUM_ACTIONS))
+        self.assertEqual(sizes, set(TABLE_SIZES))
+        self.assertGreater(len(starters), 1)
+        # A full 6-player match with random moves: the mask always matches what the engine allows.
+        env.reset(seed=1, table_size=6)
+        done = False
+        while not done:
+            pid = env.current_player_id()
+            obs, mask = env.observe(pid)
+            self.assertGreater(sum(mask), 0)
+            done, _ = env.step(random_legal_policy(obs, mask, env.state, pid, rng=rng))
+        with self.assertRaises(ValueError):
+            YearEndReviewEnv(table_sizes=(2,))
+
+    def test_dealt_cards_do_not_depend_on_the_table_size(self) -> None:
+        # Regression: picking the table size from the deck's own seed tied the set-aside card to the size
+        # (3-player games only ever set aside 4 different cards).
+        import collections
+
+        env = YearEndReviewEnv(seed=0)
+        aside: dict[int, set[str]] = collections.defaultdict(set)
+        for s in range(600):
+            state = env.reset(seed=s)
+            aside[len(state["players"])].add(state["set_aside_card"])
+        for n in TABLE_SIZES:
+            self.assertGreaterEqual(len(aside[n]), 14, (n, sorted(aside[n])))
+
+    def test_self_defeating_moves_are_recognised_and_blocked_only_when_avoidable(self) -> None:
+        from rl.nn_agent import block_self_defeating
+
+        seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "rl"} for i in range(1, 6)]
+        state = engine.create_match({"seats": seats}, seed=4)
+        engine.advance_until_input(state)
+        pid = state["players"][state["current_player_idx"]]["id"]
+        me = engine.get_player(state, pid)
+        bad = rule_policy.is_self_defeating
+
+        me["hand"] = ["the_dilettante", "the_urchin"]
+        self.assertTrue(bad(state, pid, {"card_id": "the_dilettante", "mode": "sane"}))
+        self.assertFalse(bad(state, pid, {"card_id": "the_urchin", "mode": "sane"}))
+        mask = legal_action_mask(state, pid)
+        blocked = block_self_defeating(state, pid, mask, CURRENT)
+        kept = [action_idx_to_move(state, pid, i)["card_id"] for i, ok in enumerate(blocked) if ok]
+        self.assertEqual(set(kept), {"the_urchin"})
+
+        me["hand"] = ["the_musician", "cthulhu"]
+        self.assertTrue(bad(state, pid, {"card_id": "the_musician", "mode": "sane", "target": pid}))
+        self.assertTrue(bad(state, pid, {"card_id": "cthulhu", "mode": "sane"}))
+        me["discards"] = ["nightgaunt", "cultists"]  # two insane cards: insane 辞职信 now wins
+        self.assertFalse(bad(state, pid, {"card_id": "cthulhu", "mode": "insane"}))
+
+        me["elimination_immune"] = True  # after 老板的把柄 (insane) nothing can knock the player out
+        me["hand"] = ["the_dilettante", "the_urchin"]
+        self.assertFalse(bad(state, pid, {"card_id": "the_dilettante", "mode": "sane"}))
+        mask = legal_action_mask(state, pid)
+        self.assertEqual(block_self_defeating(state, pid, mask, CURRENT), mask)
+        me["elimination_immune"] = False
+
+        me["discards"] = []
+        me["hand"] = ["the_dilettante", "stowaway_eggs"]  # nothing safe to play: leave the mask alone
+        mask = legal_action_mask(state, pid)
+        self.assertEqual(block_self_defeating(state, pid, mask, CURRENT), mask)
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
@@ -226,6 +330,37 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
             self.assertEqual(resp["awaiting"], "human")
             self.assertEqual(session.committed_state, ctrl.state)
 
+    def test_nn_agent_plays_every_table_size_with_a_current_model_and_4p_with_a_legacy_one(self) -> None:
+        import asyncio
+        from rl.model import PolicyValueMLP
+        from rl.nn_agent import make_nn_agent_factory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for layout, sizes in ((CURRENT, TABLE_SIZES), (LEGACY, (3, 4))):
+                models_dir = Path(tmp) / f"m{layout.max_seats}"
+                PolicyValueMLP(layout.obs_dim, layout.num_actions, hidden_dim=32).save(models_dir / "ppo_hard.pt")
+                for block in (False, True):
+                    agent = make_nn_agent_factory(models_dir=models_dir, block_self_defeating_moves=block)("x", "nn_hard")
+                    for n in sizes:
+                        seats = [{"id": f"p{i}", "name": f"P{i}", "is_human": False, "model": "nn_hard"} for i in range(1, n + 1)]
+                        state = engine.create_match({"seats": seats}, seed=n)
+                        for _ in range(30):
+                            engine.advance_until_input(state)
+                            if state["phase"] not in ("awaiting_move", "awaiting_rlyeh_decision", "awaiting_tillinghast_redistribute"):
+                                break
+                            pid = state["players"][state["current_player_idx"]]["id"]
+                            move = asyncio.run(agent(state, pid))
+                            self.assertTrue(engine.apply_move(state, pid, move)["ok"], (layout, n, move))
+
+    def test_per_size_evaluation_reports_every_table_size(self) -> None:
+        from rl.model import PolicyValueMLP
+        from rl.train_ppo import evaluate_by_table_size, format_eval
+
+        results = evaluate_by_table_size(PolicyValueMLP(OBS_DIM, NUM_ACTIONS, hidden_dim=32), num_matches=1)
+        self.assertEqual(set(results), set(TABLE_SIZES))
+        self.assertTrue(all(set(r) == {"random", "heuristic"} for r in results.values()))
+        self.assertEqual(len(format_eval(results).splitlines()), len(TABLE_SIZES))
+
     def test_saved_checkpoints_load_with_weights_only_true(self) -> None:
         from rl.model import PolicyValueMLP
         from rl.nn_agent import MODELS_DIR
@@ -235,8 +370,8 @@ class TestPyTorchMLPAndPPO(unittest.TestCase):
             if not ckpt.exists():
                 self.skipTest(f"{ckpt} not present")
             model = PolicyValueMLP.load(ckpt, device="cpu")
-            self.assertEqual(model.obs_dim, OBS_DIM)
-            self.assertEqual(model.num_actions, NUM_ACTIONS)
+            # Shipped checkpoints may still use the original 4-seat layout; either layout must be recognised.
+            self.assertIn(layout_for_dims(model.obs_dim, model.num_actions), (CURRENT, LEGACY))
 
 
 if __name__ == "__main__":

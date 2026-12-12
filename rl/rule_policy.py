@@ -189,6 +189,29 @@ def _score(
     return score
 
 
+def is_self_defeating(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> bool:
+    """True if `move` knocks its own player out (the same cases `_score` rates -95/-100):
+    playing 老板的亲戚 or 锅, playing 辞职信 without the insane win, or making yourself discard one of those
+    by targeting yourself with 产品经理 / 抢功劳的同事. Never true while the player can't be knocked out
+    (after playing 老板的把柄 insane), since every knockout goes through engine.eliminate_player's check."""
+    cid = move.get("card_id")
+    if not cid:
+        return False  # R'lyeh decisions and the like
+    me = engine.get_player(state, player_id)
+    if me.get("elimination_immune"):
+        return False
+    if cid == "cthulhu":
+        return not (move.get("mode") == "insane" and engine.insane_discard_count(me, engine.state_theme(state)) >= 2)
+    if cid in _SELF_ELIMINATING:
+        return True
+    if move.get("target") == player_id and cid in ("the_musician", "stowaway"):
+        rest = list(me["hand"])
+        if cid in rest:
+            rest.remove(cid)
+        return bool(rest) and rest[0] in ("the_dilettante", "cthulhu")
+    return False
+
+
 def move_to_action_idx(state: dict[str, Any], player_id: str, move: dict[str, Any]) -> int | None:
     """Convert an engine move into its index in rl.encoding.ACTION_TABLE (None if the table can't express it,
     e.g. a target more seats away than the table covers)."""
