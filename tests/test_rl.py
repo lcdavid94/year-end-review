@@ -14,6 +14,7 @@ from rl.encoding import (
     encode_observation,
     legal_action_mask,
 )
+from rl import rule_policy
 from rl.env import YearEndReviewEnv, heuristic_policy, random_legal_policy
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -76,6 +77,27 @@ class TestRLEncodingAndEnv(unittest.TestCase):
                 wins += 1
         # 4-player random baseline is 25%; heuristic should clearly beat it
         self.assertGreater(wins / total, 0.35)
+
+    def test_heuristic_policy_plays_exactly_the_rule_policy_move(self) -> None:
+        """heuristic_policy is rl.rule_policy converted to action indices: every move it picks must be
+        legal and convert back to the very move the rule policy chose."""
+        env = YearEndReviewEnv(seed=11)
+        checked = 0
+        for i in range(12):
+            env.reset(seed=900 + i)
+            done = False
+            while not done:
+                pid = env.current_player_id()
+                obs, mask = env.observe(pid)
+                move = rule_policy.choose_move(env.state, pid, random.Random(checked))
+                act = heuristic_policy(obs, mask, env.state, pid, rng=random.Random(checked))
+                self.assertTrue(mask[act])
+                if sum(mask) > 1:
+                    self.assertEqual(rule_policy.move_to_action_idx(env.state, pid, move), act)
+                    self.assertEqual(action_idx_to_move(env.state, pid, act), move)
+                    checked += 1
+                done, _ = env.step(act)
+        self.assertGreater(checked, 100)
 
     def test_tillinghast_helper_produces_valid_assignment(self) -> None:
         state = engine.create_match({"theme": "zh"}, seed=9)

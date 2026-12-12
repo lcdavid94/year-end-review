@@ -5,6 +5,7 @@ import unittest
 import engine
 import referee_runner as rr
 import rule_bot
+from rl import rule_policy
 from game_session import GameSession, SeatError
 from test_referee_runner import _invoke_handler, _seated_game
 
@@ -25,7 +26,7 @@ def _play_out(state: dict, rng: random.Random, max_steps: int = 5000) -> None:
         if state["phase"] in ("round_over", "match_over"):
             continue
         pid = state["players"][state["current_player_idx"]]["id"]
-        move = rule_bot.choose_move(state, pid, rng)
+        move = rule_policy.choose_move(state, pid, rng)
         res = engine.apply_move(state, pid, move)
         if not res.get("ok"):
             raise AssertionError(f"rule bot move rejected: {move} -> {res}")

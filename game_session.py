@@ -37,7 +37,7 @@ import presentation as presentation_mod
 import themes
 
 
-AI_MODELS = ("nn_easy", "nn_medium", "nn_hard", "rule")  # "rule": the temporary rule bot (rule_bot.py)
+AI_MODELS = ("nn_easy", "nn_medium", "nn_hard", "rule")  # "rule": the temporary rule-based seat (rule_bot.py)
 MAX_NAME_LEN = 24
 ONLINE_WINDOW_S = 10.0  # browsers poll every 250 ms; this many seconds of silence means "offline"
 

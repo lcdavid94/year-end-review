@@ -10,10 +10,8 @@ import random
 from typing import Any, Callable
 
 import engine
+from rl import rule_policy
 from rl.encoding import (
-    ACTION_TABLE,
-    ACTION_TO_IDX,
-    NUM_ACTIONS,
     action_idx_to_move,
     choose_tillinghast_redistribution,
     encode_observation,
@@ -43,76 +41,15 @@ def heuristic_policy(
     player_id: str,
     rng: random.Random | None = None,
 ) -> int:
-    """Strong hand-crafted baseline bot (avoids self-elim, uses shoggoth/cthulhu wins, snipes high threats)."""
+    """Hand-crafted baseline bot (rl/rule_policy.py) as an action index, for training and evaluation."""
     legal_indices = [i for i, ok in enumerate(mask) if ok]
     if len(legal_indices) == 1:
         return legal_indices[0]
-
-    me = engine.get_player(state, player_id)
-    my_ins = engine.insane_discard_count(me)
-    hand = list(me["hand"])
-
-    # R'lyeh decision: end round if holding 7 or 8
-    if state["phase"] == "awaiting_rlyeh_decision":
-        my_val = engine.card_info(hand[0])["value"] if hand else 0
-        want_end = my_val >= 7
-        idx = ACTION_TO_IDX[("rlyeh", want_end)]
-        return idx if mask[idx] else legal_indices[0]
-
-    best_score = -1e9
-    best_actions: list[int] = []
-
-    for idx in legal_indices:
-        spec = ACTION_TABLE[idx]
-        if spec[0] != "play":
-            continue
-        _, cid, mode, rel_target, guess = spec
-        other_cards = list(hand)
-        if cid in other_cards:
-            other_cards.remove(cid)
-        rem_id = other_cards[0] if other_cards else None
-        rem_val = engine.card_info(rem_id)["value"] if rem_id else 0
-
-        score = 0.0
-        # Instant win plays
-        if cid == "cthulhu" and mode == "insane" and my_ins >= 2:
-            score += 100.0
-        elif cid == "shoggoth" and mode == "insane" and rem_val >= 5:
-            score += 80.0
-        # Avoid self-elimination
-        elif cid in ("the_dilettante", "stowaway_eggs"):
-            score -= 100.0
-        elif cid == "cthulhu":
-            score -= 100.0
-        elif cid in ("the_musician", "stowaway") and mode == "sane" and rel_target == 0 and rem_id in ("the_dilettante", "cthulhu"):
-            score -= 95.0
-        else:
-            # Prefer insane effects when available
-            if mode == "insane":
-                score += 6.0
-            # Prefer playing lower value cards to keep higher card in hand
-            score += (8 - engine.card_info(cid)["value"]) * 0.6
-            # Card 3 compare: only compare when holding >= 5
-            if cid in ("the_boxer", "deep_one") and mode == "sane":
-                score += (rem_val - 4) * 2.0
-            # Card 1 guesses: prefer guessing higher/common values (5, 4, 3, 2, 6, 8)
-            if guess is not None:
-                if guess in (2, 3, 4, 5):
-                    score += 1.5
-                elif guess in (6, 8):
-                    score += 1.0
-            # Prefer targeting opponents (not self) when possible
-            if rel_target == 0:
-                score -= 2.5
-
-        if score > best_score + 1e-6:
-            best_score = score
-            best_actions = [idx]
-        elif abs(score - best_score) <= 1e-6:
-            best_actions.append(idx)
-
-    r = rng or random
-    return r.choice(best_actions) if best_actions else legal_indices[0]
+    move = rule_policy.choose_move(state, player_id, rng)
+    idx = rule_policy.move_to_action_idx(state, player_id, move)
+    if idx is None or not mask[idx]:
+        return (rng or random).choice(legal_indices)  # the action table can't express this move
+    return idx
 
 
 class YearEndReviewEnv:
