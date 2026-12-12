@@ -470,6 +470,26 @@ body {
   animation: targetPulse 0.9s ease-in-out infinite alternate;
 }
 
+/* Clickable target seats while choosing a card's target. */
+.seat-slot.targetable .seat-card,
+.human-meta.targetable {
+  cursor: pointer;
+  border-color: rgba(217, 180, 74, 0.75);
+  box-shadow: 0 0 0 1px rgba(217, 180, 74, 0.35);
+}
+.human-meta.targetable { border-style: dashed; }
+.seat-slot.targetable:hover .seat-card,
+.human-meta.targetable:hover {
+  border-color: var(--gold);
+  box-shadow: 0 0 14px rgba(217, 180, 74, 0.55);
+}
+.seat-slot.target-picked .seat-card,
+.human-meta.target-picked {
+  border-color: var(--gold);
+  border-style: solid;
+  box-shadow: 0 0 0 2px var(--gold), 0 0 18px rgba(217, 180, 74, 0.6);
+}
+
 @keyframes targetPulse {
   from { box-shadow: 0 0 14px rgba(255, 107, 139, 0.45); }
   to { box-shadow: 0 0 28px rgba(255, 107, 139, 0.85); }
@@ -1045,8 +1065,11 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  /* Same box size whether or not it's a clickable target, so the bar doesn't shift. */
+  padding: 6px 9px 7px;
+  border: 1.5px solid transparent;
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
 }
 
 .human-play-row {

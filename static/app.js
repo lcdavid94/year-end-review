@@ -1314,8 +1314,48 @@ function renderHumanArea(
   renderActionControls(state, interactiveNow);
 }
 
+// While a card that needs a target is selected, the valid targets' seat boxes (your own info bar for
+// yourself) are clickable and do the same as the matching target button.
+const TARGET_SEAT_IDS = ["seat-left", "seat-top", "seat-right", "human-meta"];
+
+function targetSeatElement(playerId, state) {
+  if (isViewer(playerId, state)) return document.getElementById("human-meta");
+  const pos = seatPosition(playerId, state);
+  return pos ? document.getElementById(`seat-${pos}`) : null;
+}
+
+function syncTargetableSeats(state, targetIds = [], picked = null) {
+  for (const id of TARGET_SEAT_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.classList.remove("targetable", "target-picked");
+    delete el.dataset.targetPlayer;
+  }
+  for (const pid of targetIds) {
+    const el = targetSeatElement(pid, state);
+    if (!el) continue;
+    el.classList.add("targetable");
+    el.classList.toggle("target-picked", pid === picked);
+    el.dataset.targetPlayer = pid;
+  }
+}
+
+for (const id of TARGET_SEAT_IDS) {
+  const el = document.getElementById(id);
+  if (!el) continue;
+  el.addEventListener("click", (e) => {
+    // Buttons inside a seat (e.g. the host's reopen-seat button) keep their own meaning.
+    if (e.target.closest("button")) return;
+    const pid = el.dataset.targetPlayer;
+    if (!pid || !el.classList.contains("targetable") || pendingSubmission || !currentState) return;
+    selectedTarget = pid;
+    renderActionControls(currentState, true);
+  });
+}
+
 function renderActionControls(state, interactiveNow = false) {
   const box = document.getElementById("action-controls");
+  syncTargetableSeats(state);
 
   if (!interactiveNow) {
     const waitSub = ui("waiting_for_others");
@@ -1357,6 +1397,7 @@ function renderActionControls(state, interactiveNow = false) {
   if (selectedGuess !== null && !guessOptions.includes(selectedGuess)) {
     selectedGuess = null;
   }
+  if (!pendingSubmission) syncTargetableSeats(state, validTargets, selectedTarget);
 
   const modeHtml =
     modesForCard.length > 1
