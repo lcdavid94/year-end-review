@@ -1,6 +1,6 @@
 # 《年终述职》（Year-End Review）— 27-Card Workplace Deduction Game
 
-A standalone, 100% offline browser card game for 1 human player + 3 local PyTorch neural-network CPU opponents. Zero API keys, zero cloud dependencies.
+A browser card game for 4 seats: play alone against 3 local PyTorch neural-network CPU opponents, or invite friends to take some of the seats. Zero API keys, zero cloud dependencies.
 
 > 📖 **背景故事与完整中文规则**：参见 [RULES_ZH.md](RULES_ZH.md)
 
@@ -13,6 +13,28 @@ python play_offline.py
 This starts the local web server and background referee at `http://127.0.0.1:8765` and opens your browser automatically. Use `--no-browser` to skip auto-opening.
 
 Each browser tab gets its own game, identified by `?game=<id>` in the URL (reload or bookmark it to keep playing the same game). Several games can run at once; games idle for 6 hours are cleaned up when room is needed (`--max-games`, default 64).
+
+## Play Online with Friends
+
+Whoever runs the server is the **host**. Friends join through an invite link; the game itself always runs on the host's machine.
+
+1. **Make the server reachable** with a tunnel (no router changes needed). Either:
+   - **cloudflared** (anyone with the link can connect): `cloudflared tunnel --url http://127.0.0.1:8765` prints a `https://<random>.trycloudflare.com` address.
+   - **Tailscale** (only people on your tailnet, or whom you share the machine with): `tailscale serve 8765` serves it at `https://<machine>.<tailnet>.ts.net` (see `tailscale serve --help` for your version).
+2. **Start the game with that address** so invite links point to it:
+   ```bash
+   python play_offline.py --public-url https://<your-tunnel-address>
+   ```
+   (Alternatively, open the game yourself through the tunnel address; invite links then use it automatically.)
+3. **In the lobby**, set the seats you want friends in to **开放给好友** (open), then copy the **invite link** and send it. Each friend enters a name and takes the first open seat. You can't start until every open seat is taken (or switched back to AI).
+4. **Only the host** changes seats, starts matches, deals the next round, and returns everyone to the lobby.
+
+Things to know:
+- Your seat lives in your browser (a per-seat key in local storage). Reloading keeps it; another browser or device does not.
+- If a friend disconnects, their seat shows **离线** and the table **waits for them** — there is no AI takeover. If they can't get back in (e.g. different device), the host can press **重新开放座位** on their seat: the next person to open the invite link takes that seat over with the same cards.
+- The host's seat can't be reopened. If the host loses their seat (e.g. clears browser data), nobody can deal or change seats any more; start a new game instead.
+- Anyone with the invite link can take an open or reopened seat, so share it only with the people you're playing with, and stop the tunnel when you're done.
+- Keep `--host 127.0.0.1` (the default) behind a tunnel. Use `--host 0.0.0.0` only to accept direct connections on your LAN or tailnet.
 
 ## Features
 

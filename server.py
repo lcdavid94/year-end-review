@@ -5,12 +5,14 @@ Local HTTP Server for 《年终述职》 (Year-End Review Card Game).
 Games live in a GameRegistry; every per-game route is scoped by game id. The caller's identity comes ONLY
 from the `X-Seat-Token` header (issued when creating or joining a game), never from the request body.
 
-- GET  /api/config                     static themes + card catalog (shared by all games)
+- GET  /api/config                     themes + card catalog, and the public base URL for invite links
 - POST /api/games                      create a game; the creator holds the host seat
                                        -> {"game_id", "token", "player_id"}
 - GET  /api/games/<id>/state           the caller's own view (+ "seats", "me"); without a seat: a "join" view
 - POST /api/games/<id>/join            {"name"} take the first open seat (lobby only) -> {"token", "player_id"}
 - POST /api/games/<id>/seats           host only, lobby only: {"index", "kind"?, "name"?, "model"?}
+- POST /api/games/<id>/reissue         host only, any time: {"index"} revoke a friend's token so the next
+                                       visitor to join takes that seat over (same player, same cards)
 - POST /api/games/<id>/move            the caller's move; validated synchronously, 400 on rejection
 - POST /api/games/<id>/new-game|next-round|lobby
                                        host only; submitted to that game's referee asyncio.Queue
@@ -33,7 +35,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = ROOT_DIR / "static"
 
 TOKEN_HEADER = "X-Seat-Token"
-_HOST_ACTIONS = {"seats", "new-game", "next-round", "lobby"}
+_HOST_ACTIONS = {"seats", "reissue", "new-game", "next-round", "lobby"}
 _POST_ACTIONS = _HOST_ACTIONS | {"join", "move"}
 _EVENT_ROUTES = {
     "new-game": "new_game",
@@ -42,16 +44,21 @@ _EVENT_ROUTES = {
 }
 
 
-def get_config() -> dict[str, Any]:
+def get_config(public_url: str | None = None) -> dict[str, Any]:
     return {
         "default_theme": themes.DEFAULT_THEME,
         "themes": themes.get_all_themes_payload(),
+        # Base URL friends can reach (e.g. a tunnel); None means "use the address the page was opened at".
+        "public_url": public_url,
     }
 
 
 class GameHTTPServer(ThreadingHTTPServer):
-    def __init__(self, server_address: tuple[str, int], registry: GameRegistry) -> None:
+    def __init__(
+        self, server_address: tuple[str, int], registry: GameRegistry, public_url: str | None = None
+    ) -> None:
         self.registry = registry
+        self.public_url = public_url.rstrip("/") if public_url else None
         super().__init__(server_address, GameHTTPHandler)
 
 
@@ -114,7 +121,7 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         route = self.path.split("?")[0]
         if route == "/api/config":
-            self._send_json(get_config())
+            self._send_json(get_config(getattr(self.server, "public_url", None)))
             return
         scoped = _split_game_route(route)
         if scoped is not None and scoped[1] == "state":
@@ -185,6 +192,8 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                 session.submit({"type": "human_move", "player_id": player_id, "payload": body})
             elif action == "seats":
                 session.configure_seat(body.get("index"), body.get("kind"), body.get("name"), body.get("model"))
+            elif action == "reissue":
+                session.reissue_seat(body.get("index"))
             elif action == "new-game":
                 config = session.begin_match(body.get("theme"), body.get("sanity_check_stop_on_insane", True))
                 session.submit({"type": "new_game", "payload": config})
@@ -199,5 +208,5 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
-def make_server(host: str, port: int, registry: GameRegistry) -> GameHTTPServer:
-    return GameHTTPServer((host, port), registry)
+def make_server(host: str, port: int, registry: GameRegistry, public_url: str | None = None) -> GameHTTPServer:
+    return GameHTTPServer((host, port), registry, public_url)

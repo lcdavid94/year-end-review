@@ -9,6 +9,7 @@ Starts both in one process (connected via an in-memory GameRegistry of GameSessi
 Usage:
     python play_offline.py
     python play_offline.py --port 8765 --default-difficulty nn_easy
+    python play_offline.py --public-url https://example.trycloudflare.com   # invite friends via a tunnel
 """
 
 from __future__ import annotations
@@ -39,7 +40,16 @@ def _start_referee_loop(*, ready_flag: threading.Event) -> asyncio.AbstractEvent
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Play 《年终述职》 100% offline against local PyTorch NN bots")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Address to listen on. Keep 127.0.0.1 behind a tunnel; use 0.0.0.0 to accept LAN/tailnet connections",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=None,
+        help="Address friends use to reach this server (e.g. your tunnel URL); used for invite links",
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--default-difficulty",
@@ -50,6 +60,8 @@ def main() -> None:
     parser.add_argument("--max-games", type=int, default=64, help="Maximum concurrent games kept in memory")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
     args = parser.parse_args()
+    if args.public_url and not args.public_url.startswith(("http://", "https://")):
+        parser.error("--public-url must start with http:// or https:// (e.g. https://example.trycloudflare.com)")
 
     ckpt_map = {
         "nn_easy": "ppo_easy.pt",
@@ -80,12 +92,15 @@ def main() -> None:
         raise SystemExit("Timed out waiting for referee event loop to start.")
     registry.attach_loop(loop)
 
-    url = f"http://{args.host}:{args.port}"
+    local_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+    url = f"http://{local_host}:{args.port}"
     print(f"《年终述职》 Offline NN Mode running at {url} (Ctrl+C to stop)", flush=True)
+    if args.public_url:
+        print(f"Invite links will use {args.public_url.rstrip('/')}", flush=True)
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
-    httpd = make_server(args.host, args.port, registry)
+    httpd = make_server(args.host, args.port, registry, args.public_url)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

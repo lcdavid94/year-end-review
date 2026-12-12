@@ -15,6 +15,9 @@ Guarantees:
   configured and joined only in the lobby, and are locked from the moment a match start is accepted
   (`begin_match`) until the table returns to the lobby, so the running match and the seats always agree.
   Every change bumps `state_version` so all browsers re-render.
+- Presence: a seat is "online" while its holder keeps polling (seen within ONLINE_WINDOW_S). The host can
+  reissue an offline friend's seat at any time, even mid-match: its token is revoked and the next visitor
+  to join takes the seat over as the same player (same id, name and cards).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import copy
 import hmac
 import secrets
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -34,6 +38,7 @@ import themes
 
 AI_MODELS = ("nn_easy", "nn_medium", "nn_hard")
 MAX_NAME_LEN = 24
+ONLINE_WINDOW_S = 10.0  # browsers poll every 250 ms; this many seconds of silence means "offline"
 
 
 class SeatError(ValueError):
@@ -63,6 +68,8 @@ class GameSession:
         meta = themes.load_theme(self.theme_id)["meta"]
         self._default_ai_names = {i: c["name"] for i, c in enumerate(meta["default_cpus"], start=1)}
         self._seats_locked = False  # True from an accepted match start until the next lobby
+        self.clock = time.monotonic  # replaceable in tests
+        self._last_seen: dict[str, float] = {}  # player_id -> last poll time
         self.seats: list[dict[str, Any]] = [
             {
                 "id": "p1",
@@ -70,11 +77,20 @@ class GameSession:
                 "name": meta["default_human_name"],
                 "model": None,
                 "token": secrets.token_urlsafe(18),
+                "reclaimable": False,
             }
         ]
+        self._last_seen["p1"] = self.clock()
         for i, cpu in enumerate(meta["default_cpus"][: engine.SEAT_COUNT - 1], start=2):
             self.seats.append(
-                {"id": f"p{i}", "kind": "ai", "name": cpu["name"], "model": cpu.get("model") or "nn_easy", "token": None}
+                {
+                    "id": f"p{i}",
+                    "kind": "ai",
+                    "name": cpu["name"],
+                    "model": cpu.get("model") or "nn_easy",
+                    "token": None,
+                    "reclaimable": False,
+                }
             )
 
         self.publish_lobby(theme_id=theme_id)
@@ -105,6 +121,7 @@ class GameSession:
     def public_seats(self) -> list[dict[str, Any]]:
         """Seat list safe to show anyone (never includes tokens)."""
         with self.lock:
+            now = self.clock()
             return [
                 {
                     "index": i,
@@ -113,9 +130,18 @@ class GameSession:
                     "name": s["name"],
                     "model": s["model"],
                     "is_host": i == 0,
+                    "reclaimable": s["reclaimable"],
+                    "online": self._is_online(s, now),
                 }
                 for i, s in enumerate(self.seats)
             ]
+
+    def _is_online(self, seat: dict[str, Any], now: float) -> bool:
+        if seat["kind"] == "ai":
+            return True
+        if seat["kind"] != "human" or not seat["token"]:
+            return False
+        return now - self._last_seen.get(seat["id"], float("-inf")) < ONLINE_WINDOW_S
 
     def state_payload(self, token: str | None) -> dict[str, Any]:
         """Everything GET /state returns for the holder of `token`, read under one lock so the seats,
@@ -126,13 +152,17 @@ class GameSession:
         """
         with self.lock:
             seat = self._seat_for_token(token)
+            if seat:
+                self._last_seen[seat["id"]] = self.clock()  # polling is what keeps a seat "online"
             seats = self.public_seats()
             view = self.get_view(seat["id"]) if seat else None
             if view is None:
                 lobby = self.view.get("phase") == "lobby"
+                can_take_open = lobby and not self._seats_locked and any(s["kind"] == "open" for s in seats)
                 return {
                     "phase": "join",
-                    "joinable": lobby and not self._seats_locked and any(s["kind"] == "open" for s in seats),
+                    "joinable": can_take_open or any(s["reclaimable"] for s in seats),
+                    "reclaim_name": next((s["name"] for s in seats if s["reclaimable"]), None),
                     "match_running": not lobby,
                     "theme": self.theme_id,
                     "session_id": self.session_id,
@@ -158,17 +188,53 @@ class GameSession:
         self.version += 1
         self.view = dict(self.view, state_version=self.version)
 
+    def _bump_seat_change(self) -> None:
+        """A seat changed hands. In the lobby, republish the lobby view; mid-match, only advance the
+        version that join screens report, so visitors see a seat open up (or get taken) while seated
+        players' views, which carry their own version, don't re-render or replay animations."""
+        if self.view.get("phase") == "lobby":
+            self._bump_lobby()
+        else:
+            self.version += 1
+
     def join(self, name: Any) -> tuple[str, str]:
-        """Take the first open seat; returns (token, player_id)."""
+        """Take over a reissued seat (any time, even mid-match), else the first open seat (lobby only).
+
+        Returns (token, player_id). A reissued seat keeps its player id and name, so the running match
+        simply continues with its new holder.
+        """
         with self.lock:
+            for seat in self.seats:
+                if seat["reclaimable"]:
+                    seat.update(token=secrets.token_urlsafe(18), reclaimable=False)
+                    self._last_seen[seat["id"]] = self.clock()
+                    self._bump_seat_change()
+                    return seat["token"], seat["id"]
             self._require_lobby()
             for i, seat in enumerate(self.seats):
                 if seat["kind"] == "open":
                     seat.update(kind="human", name=_clean_name(name, self._fallback_name(i)), model=None,
                                 token=secrets.token_urlsafe(18))
+                    self._last_seen[seat["id"]] = self.clock()
                     self._bump_lobby()
                     return seat["token"], seat["id"]
             raise SeatError("No open seats left in this game.")
+
+    def reissue_seat(self, index: Any) -> None:
+        """Host-only (enforced by the caller): revoke a friend's token so someone can take their seat over.
+
+        Allowed mid-match: the seat stays a human seat with the same id, so the match is unaffected; it
+        just waits until the seat is taken over.
+        """
+        with self.lock:
+            if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index < len(self.seats):
+                raise SeatError("Only a friend's seat can be reissued.")
+            seat = self.seats[index]
+            if seat["kind"] != "human":
+                raise SeatError("Only a friend's seat can be reissued.")
+            seat.update(token=None, reclaimable=True)
+            self._last_seen.pop(seat["id"], None)
+            self._bump_seat_change()
 
     def configure_seat(self, index: Any, kind: Any = None, name: Any = None, model: Any = None) -> None:
         """Host-only (enforced by the caller): rename a seat, or switch seats 2+ between AI and open.
@@ -188,6 +254,7 @@ class GameSession:
                     raise SeatError("A seat can only be set to AI or open.")
                 if kind != seat["kind"]:
                     seat["token"] = None
+                    seat["reclaimable"] = False
                     seat["kind"] = kind
                     seat["model"] = "nn_easy" if kind == "ai" else None
                     if kind == "ai":
@@ -252,6 +319,11 @@ class GameSession:
             self._live_state = None
             self.human_move_pending = False
             self._seats_locked = False
+            # A seat reopened mid-match that nobody took over becomes a normal open seat in the lobby,
+            # so the "can't start while a seat is open" rule covers it.
+            for seat in self.seats:
+                if seat["reclaimable"]:
+                    seat.update(kind="open", name="", model=None, token=None, reclaimable=False)
             view: dict[str, Any] = {
                 "phase": "lobby",
                 "theme": tid,

@@ -11,6 +11,7 @@ let submitSafetyTimer = null;
 
 // Theme / localization state (loaded once from /api/config)
 let themesMap = {};
+let publicBaseUrl = null; // from /api/config: the address friends can reach (e.g. a tunnel)
 let selectedThemeId = "zh";
 let appliedThemeId = null;
 let lastGuideThemeId = null;
@@ -220,7 +221,7 @@ function renderLobby(state) {
   const joinView = state.phase === "join";
 
   const shareInput = document.getElementById("share-link");
-  if (shareInput && gameId) shareInput.value = `${window.location.origin}/?game=${gameId}`;
+  if (shareInput && gameId) shareInput.value = `${publicBaseUrl || window.location.origin}/?game=${gameId}`;
   setText("label-share-link", ui("share_link_label"));
 
   document.getElementById("join-panel").classList.toggle("hidden", !joinView);
@@ -229,14 +230,23 @@ function renderLobby(state) {
     setText("join-heading", ui("join_heading"));
     setText(
       "join-note",
-      state.match_running ? ui("join_match_running") : state.joinable ? ui("join_note") : ui("join_full")
+      state.reclaim_name
+        ? ui("join_reclaim", { name: state.reclaim_name })
+        : state.match_running
+        ? ui("join_match_running")
+        : state.joinable
+        ? ui("join_note")
+        : ui("join_full")
     );
     const joinBtn = document.getElementById("btn-join");
     if (!joinBtn.dataset.busy) {
       joinBtn.disabled = !state.joinable;
       joinBtn.textContent = ui("btn_join");
     }
-    document.getElementById("join-name").placeholder = ui("cpu_name_placeholder");
+    // Taking over a reopened seat keeps that seat's name, so don't ask for one.
+    const joinName = document.getElementById("join-name");
+    joinName.placeholder = ui("cpu_name_placeholder");
+    joinName.classList.toggle("hidden", Boolean(state.reclaim_name));
     return;
   }
 
@@ -321,6 +331,80 @@ async function sendSeatChange(payload) {
     res = null;
   }
   lobbyRenderKey = ""; // re-render from the server's answer on the next poll, success or not
+  if (!res || !res.ok) {
+    setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+  }
+}
+
+// Presence changes without a new state version (a friend's browser simply stops polling), so this runs
+// after every poll: offline / waiting-for-takeover badges, the host's reissue button, and the
+// "waiting for X to reconnect" note when the table is stuck on an absent player.
+// Phases in which the table is waiting for the current player to act.
+const WAITING_PHASES = ["awaiting_move", "awaiting_rlyeh_decision", "awaiting_tillinghast_redistribute"];
+
+function renderPresence(state) {
+  if (!state || !state.seats || !currentState) return;
+  const inMatch = !isLobbyPhase(state.phase);
+  for (const seat of state.seats) {
+    let el = null;
+    if (inMatch) {
+      // Attach to the seat card itself (rebuilt on every render), not its wider layout slot.
+      const slot = isViewer(seat.id, state) ? null : document.getElementById(`seat-${seatPosition(seat.id, state)}`);
+      el = slot && (slot.querySelector(".seat-card") || slot);
+    } else {
+      el = document.querySelector(`#cpu-config-list [data-seat-index="${seat.index}"]`);
+    }
+    if (!el) continue;
+    const label = seat.reclaimable
+      ? ui("seat_reissued_badge")
+      : seat.kind === "human" && !seat.online
+      ? ui("offline_badge")
+      : "";
+    el.classList.toggle("seat-offline", Boolean(label));
+    if (label) el.dataset.presence = label;
+    else delete el.dataset.presence;
+
+    const wantButton = inMatch && amHost(state) && !seat.is_host && seat.kind === "human" && !seat.online && !seat.reclaimable;
+    let btn = el.querySelector(".reissue-btn");
+    if (wantButton && !btn) {
+      btn = document.createElement("button");
+      btn.className = "btn btn-ghost reissue-btn";
+      btn.textContent = ui("btn_reissue_seat");
+      btn.onclick = () => reissueSeat(seat.index, seat.name);
+      el.appendChild(btn);
+    } else if (!wantButton && btn) {
+      btn.remove();
+    }
+  }
+
+  // Only touch the status line when the waiting note itself changes: error messages written there by
+  // other code (a rejected move, a failed seat change) must stay until the next real update.
+  const statusEl = document.getElementById("status-text");
+  if (statusEl && statusEl.dataset.base !== undefined) {
+    let note = "";
+    const waitingForMove = WAITING_PHASES.includes(state.phase);
+    if (waitingForMove && state.current_player_id && !isViewer(state.current_player_id, state)) {
+      const cur = state.seats.find((seat) => seat.id === state.current_player_id);
+      if (cur && cur.kind === "human" && (!cur.online || cur.reclaimable)) {
+        note = ui("waiting_reconnect", { name: cur.name });
+      }
+    }
+    if (note !== (statusEl.dataset.note || "")) {
+      statusEl.textContent = note ? `${statusEl.dataset.base} · ${note}` : statusEl.dataset.base;
+      statusEl.dataset.note = note;
+    }
+  }
+}
+
+async function reissueSeat(index, name) {
+  if (!amHost() || !window.confirm(ui("confirm_reissue", { name }))) return;
+  const requestedId = gameId;
+  let res = null;
+  try {
+    res = await postJson(gameUrl("reissue", requestedId), { index }, requestedId);
+  } catch (err) {
+    res = null;
+  }
   if (!res || !res.ok) {
     setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
   }
@@ -638,7 +722,7 @@ function renderOpponents(
         ${dialogHtml}
         <div class="seat-header">
           <div class="seat-name">${escapeHtml(p.name)}</div>
-          <span class="seat-model">${escapeHtml(p.model)}</span>
+          ${p.is_human ? "" : `<span class="seat-model">${escapeHtml(p.model)}</span>`}
         </div>
         <div class="badges-row">${badges.join("")}</div>
         <div class="tokens-row">${renderTokens(p.sane_tokens, p.insane_tokens)}</div>
@@ -1482,8 +1566,11 @@ function renderState(state) {
   renderLobby(state);
 
   document.getElementById("btn-new-game-header").classList.toggle("hidden", !amHost(state) || isLobbyPhase(state.phase));
-  document.getElementById("status-text").textContent =
+  const statusEl = document.getElementById("status-text");
+  statusEl.dataset.base =
     state.last_error || state.status_banner || (state.phase === "join" ? ui("join_heading") : ui("status_ready"));
+  statusEl.textContent = statusEl.dataset.base;
+  statusEl.dataset.note = "";
   const dot = document.getElementById("status-dot");
   dot.classList.remove("thinking", "your-turn");
   if (interactiveNow) {
@@ -1566,6 +1653,7 @@ async function pollState() {
       }
       renderState(data);
     }
+    renderPresence(data);
   } catch (err) {
     document.getElementById("status-text").textContent =
       err && err.isCreateGameError ? err.message : "Reconnecting to local server...";
@@ -1718,6 +1806,7 @@ async function loadConfig() {
     const cfg = await res.json();
     if (cfg && cfg.themes && Object.keys(cfg.themes).length) {
       themesMap = cfg.themes;
+      publicBaseUrl = cfg.public_url || null;
       if (cfg.default_theme && themesMap[cfg.default_theme]) {
         selectedThemeId = cfg.default_theme;
       }

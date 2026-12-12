@@ -703,5 +703,105 @@ class TestSeatsAndJoining(unittest.TestCase):
         self.assertEqual(session.public_seats()[1]["name"], "张阿姨")
 
 
+class TestPresenceAndReissue(unittest.TestCase):
+    def _two_humans_mid_match(self):
+        registry, gid, session, queue = _seated_game()
+        now = [1000.0]
+        session.clock = lambda: now[0]
+        session.configure_seat(1, "open")
+        _, guest = _invoke_handler(registry, "POST", f"/api/games/{gid}/join", {"name": "小李"})
+        state = _start_match(session)
+        return registry, gid, session, queue, guest["token"], state, now
+
+    def test_seat_goes_offline_when_its_browser_stops_polling(self) -> None:
+        registry, gid, session, _q, guest, _state, now = self._two_humans_mid_match()
+        base = f"/api/games/{gid}"
+        _invoke_handler(registry, "GET", f"{base}/state", token=guest)
+        now[0] += 5
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token=session.host_token)
+        self.assertTrue(view["seats"][1]["online"])
+        self.assertTrue(view["seats"][2]["online"], "AI seats are always online")
+        now[0] += 6  # 11 s since the friend's last poll
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token=session.host_token)
+        self.assertFalse(view["seats"][1]["online"])
+        self.assertTrue(view["seats"][0]["online"], "the host's own polling keeps the host online")
+        _invoke_handler(registry, "GET", f"{base}/state", token=guest)
+        self.assertTrue(session.public_seats()[1]["online"])
+
+    def test_host_reissues_a_seat_mid_match_and_a_new_browser_takes_it_over(self) -> None:
+        registry, gid, session, _q, guest, state, _now = self._two_humans_mid_match()
+        base = f"/api/games/{gid}"
+        hand = list(engine.get_player(state, "p2")["hand"])
+
+        code, _ = _invoke_handler(registry, "POST", f"{base}/reissue", {"index": 1}, guest)
+        self.assertEqual(code, 403, "friends can't reissue seats")
+        for bad in (0, 2, True, "1"):
+            code, _ = _invoke_handler(registry, "POST", f"{base}/reissue", {"index": bad}, session.host_token)
+            self.assertEqual(code, 409, repr(bad))
+
+        code, _ = _invoke_handler(registry, "POST", f"{base}/reissue", {"index": 1}, session.host_token)
+        self.assertEqual(code, 200)
+        _, old = _invoke_handler(registry, "GET", f"{base}/state", token=guest)
+        self.assertEqual(old["phase"], "join", "the old token stops working")
+
+        _, visitor = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertTrue(visitor["joinable"])
+        self.assertEqual(visitor["reclaim_name"], "小李")
+        self.assertNotIn("players", visitor)
+
+        code, taken = _invoke_handler(registry, "POST", f"{base}/join", {"name": "someone else"})
+        self.assertEqual((code, taken["player_id"]), (200, "p2"))
+        _, view = _invoke_handler(registry, "GET", f"{base}/state", token=taken["token"])
+        self.assertEqual(view["viewer_id"], "p2")
+        self.assertEqual([c["id"] for c in view["your_hand"]], hand)
+        self.assertEqual(session.public_seats()[1]["name"], "小李", "the seat keeps its name")
+
+        code, _ = _invoke_handler(registry, "POST", f"{base}/join", {"name": "late"})
+        self.assertEqual(code, 409, "nothing left to take mid-match")
+
+    def test_join_screens_see_a_seat_reopen_and_get_taken_mid_match(self) -> None:
+        registry, gid, session, _q, guest, _state, _now = self._two_humans_mid_match()
+        base = f"/api/games/{gid}"
+        _, host_before = _invoke_handler(registry, "GET", f"{base}/state", token=session.host_token)
+        _, visitor = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertFalse(visitor["joinable"])
+
+        _invoke_handler(registry, "POST", f"{base}/reissue", {"index": 1}, session.host_token)
+        _, reopened = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertGreater(reopened["state_version"], visitor["state_version"], "visitor must re-render")
+        self.assertTrue(reopened["joinable"])
+
+        _invoke_handler(registry, "POST", f"{base}/join", {"name": "x"})
+        _, taken = _invoke_handler(registry, "GET", f"{base}/state")
+        self.assertGreater(taken["state_version"], reopened["state_version"], "others see it was taken")
+        self.assertFalse(taken["joinable"])
+
+        _, host_after = _invoke_handler(registry, "GET", f"{base}/state", token=session.host_token)
+        self.assertEqual(host_after["state_version"], host_before["state_version"],
+                         "seated players' views (and animations) are untouched")
+
+    def test_unclaimed_reopened_seat_becomes_open_in_the_lobby(self) -> None:
+        registry, gid, session, _q, _guest, _state, _now = self._two_humans_mid_match()
+        base = f"/api/games/{gid}"
+        _invoke_handler(registry, "POST", f"{base}/reissue", {"index": 1}, session.host_token)
+        session.publish_lobby()
+        seat = session.public_seats()[1]
+        self.assertEqual((seat["kind"], seat["reclaimable"], seat["name"]), ("open", False, ""))
+        code, body = _invoke_handler(registry, "POST", f"{base}/new-game", {}, session.host_token)
+        self.assertEqual(code, 409)
+        self.assertIn("2", body["error"])
+        code, joined = _invoke_handler(registry, "POST", f"{base}/join", {"name": "小王"})
+        self.assertEqual((code, joined["player_id"]), (200, "p2"))
+        self.assertEqual(session.public_seats()[1]["name"], "小王")
+
+    def test_config_reports_the_public_url(self) -> None:
+        registry = GameRegistry()
+        _code, cfg = _invoke_handler(registry, "GET", "/api/config")
+        self.assertIsNone(cfg["public_url"])
+        from server import get_config
+
+        self.assertEqual(get_config("https://x.example")["public_url"], "https://x.example")
+
+
 if __name__ == "__main__":
     unittest.main()
