@@ -261,6 +261,9 @@ function renderLobby(state) {
   startBtn.classList.toggle("hidden", !isHost);
   if (!startBtn.dataset.busy) startBtn.disabled = openSeats > 0;
   setText("lobby-hint", !isHost ? ui("waiting_for_host") : openSeats ? ui("start_blocked_open") : "");
+  const fillBtn = document.getElementById("btn-fill-ai");
+  fillBtn.classList.toggle("hidden", !isHost || openSeats === 0);
+  fillBtn.textContent = ui("btn_fill_ai");
 
   // Re-render the seat boxes only when something changed and the host isn't editing one of them.
   const key = JSON.stringify([seats, isHost, me && me.player_id, getActiveThemeId()]);
@@ -1744,6 +1747,21 @@ document.getElementById("cpu-config-list").addEventListener("focusout", () => {
     if (currentState && isLobbyPhase(currentState.phase)) renderLobby(currentState);
   }, 0);
 });
+
+document.getElementById("btn-fill-ai").onclick = async () => {
+  if (!amHost()) return;
+  const requestedId = gameId;
+  let res = null;
+  try {
+    res = await postJson(gameUrl("fill-ai", requestedId), {}, requestedId);
+  } catch (err) {
+    res = null;
+  }
+  lobbyRenderKey = "";
+  if (!res || !res.ok) {
+    setText("status-text", handleGameNotFound(res, requestedId) ? ui("game_expired") : (res && res.error) || ui("submit_failed"));
+  }
+};
 
 document.getElementById("btn-copy-link").onclick = async () => {
   const input = document.getElementById("share-link");

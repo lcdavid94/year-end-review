@@ -12,6 +12,8 @@ python play_offline.py
 
 This starts the local web server and background referee at `http://127.0.0.1:8765` and opens your browser automatically. Use `--no-browser` to skip auto-opening.
 
+Seats 2–4 start open for friends. To play solo, press **用 AI 补满空位** (fill empty seats with AI), then **开始述职**.
+
 Each browser tab gets its own game, identified by `?game=<id>` in the URL (reload or bookmark it to keep playing the same game). Several games can run at once; games idle for 6 hours are cleaned up when room is needed (`--max-games`, default 64).
 
 ## Play Online with Friends
@@ -26,7 +28,7 @@ Whoever runs the server is the **host**. Friends join through an invite link; th
    python play_offline.py --public-url https://<your-tunnel-address>
    ```
    (Alternatively, open the game yourself through the tunnel address; invite links then use it automatically.)
-3. **In the lobby**, set the seats you want friends in to **开放给好友** (open), then copy the **invite link** and send it. Each friend enters a name and takes the first open seat. You can't start until every open seat is taken (or switched back to AI).
+3. **In the lobby**, seats 2–4 start open: copy the **invite link** and send it. Each friend enters a name and takes the first open seat. Put an AI in any seat you won't fill (per seat, or **用 AI 补满空位** for all remaining ones); you can't start while a seat is still open.
 4. **Only the host** changes seats, starts matches, deals the next round, and returns everyone to the lobby.
 
 Things to know:

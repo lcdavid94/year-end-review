@@ -10,7 +10,8 @@ Guarantees:
 - `committed_state` is updated ONLY on `commit=True` (never overwritten by animation previews).
 - Synchronous human-move validation under the lock so HTTP POST /api/move returns 400 immediately
   on illegal moves without blocking on CPU animations.
-- Seats (online play): engine.SEAT_COUNT seats in turn order; seat 0 is the host. Each human seat owns a
+- Seats (online play): engine.SEAT_COUNT seats in turn order; seat 0 is the host, the others start open
+  for friends to join, and the host can put an AI in any of them. Each human seat owns a
   secret token; the HTTP layer resolves the caller's player id from that token only. Seats can be
   configured and joined only in the lobby, and are locked from the moment a match start is accepted
   (`begin_match`) until the table returns to the lobby, so the running match and the seats always agree.
@@ -81,16 +82,9 @@ class GameSession:
             }
         ]
         self._last_seen["p1"] = self.clock()
-        for i, cpu in enumerate(meta["default_cpus"][: engine.SEAT_COUNT - 1], start=2):
+        for i in range(2, engine.SEAT_COUNT + 1):
             self.seats.append(
-                {
-                    "id": f"p{i}",
-                    "kind": "ai",
-                    "name": cpu["name"],
-                    "model": cpu.get("model") or "nn_easy",
-                    "token": None,
-                    "reclaimable": False,
-                }
+                {"id": f"p{i}", "kind": "open", "name": "", "model": None, "token": None, "reclaimable": False}
             )
 
         self.publish_lobby(theme_id=theme_id)
@@ -281,6 +275,17 @@ class GameSession:
             config = self.match_config(theme, sanity_check_stop_on_insane)
             self._seats_locked = True
             return config
+
+    def fill_open_seats_with_ai(self) -> None:
+        """Host-only (enforced by the caller): put the theme's default AI in every seat still open."""
+        with self.lock:
+            self._require_lobby()
+            for index, seat in enumerate(self.seats):
+                if seat["kind"] == "open":
+                    fallback_ai = themes.t(self.theme_id, "default_ai_name", n=index + 1)
+                    seat.update(kind="ai", name=self._default_ai_names.get(index, fallback_ai), model="nn_easy",
+                                token=None, reclaimable=False)
+            self._bump_lobby()
 
     def match_config(self, theme: Any = None, sanity_check_stop_on_insane: Any = True) -> dict[str, Any]:
         """Build engine.create_match's config from the seats; refuses while a seat is still open."""

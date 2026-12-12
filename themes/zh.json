@@ -202,6 +202,7 @@
     "host_tag": "（房主）",
     "label_seat_kind": "座位类型",
     "start_blocked_open": "还有座位在等待好友加入",
+    "btn_fill_ai": "用 AI 补满空位",
     "confirm_back_to_lobby": "结束当前对局，所有人回到大厅？",
     "offline_badge": "离线",
     "seat_reissued_badge": "等待接替",

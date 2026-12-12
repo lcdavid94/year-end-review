@@ -454,8 +454,12 @@ class _FakeQueue:
 
 
 def _seated_game() -> tuple[GameRegistry, str, GameSession, _FakeQueue]:
-    """A registry with one game whose referee queue is captured instead of run."""
+    """A registry with one game whose referee queue is captured instead of run.
+
+    Its seats start filled with AI (like a host who pressed "fill with AI"); tests open seats explicitly.
+    """
     session = GameSession()
+    session.fill_open_seats_with_ai()
     queue = _FakeQueue()
     session.attach_loop(_FakeLoop(), queue)  # type: ignore[arg-type]
     registry = GameRegistry()
@@ -544,6 +548,39 @@ class TestHTTPServerEndpoints(unittest.TestCase):
         self.assertEqual(code, 404)
         code, _ = _invoke_handler(registry, "GET", "/api/games/../state")
         self.assertEqual(code, 404)
+
+
+class TestDefaultSeats(unittest.TestCase):
+    def test_new_game_opens_every_seat_but_the_hosts(self) -> None:
+        session = GameSession()
+        self.assertEqual([s["kind"] for s in session.public_seats()], ["human", "open", "open", "open"])
+        registry = GameRegistry()
+        gid = registry.add_session(session)
+        _, view = _invoke_handler(registry, "GET", f"/api/games/{gid}/state")
+        self.assertTrue(view["joinable"], "friends can join straight away")
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/new-game", {}, session.host_token)
+        self.assertEqual(code, 409, "can't start with open seats")
+
+    def test_host_fills_the_remaining_seats_with_ai(self) -> None:
+        registry, gid, session, queue = _seated_game()
+        session.publish_lobby()
+        for i in (1, 2, 3):
+            session.configure_seat(i, "open")
+        _, friend = _invoke_handler(registry, "POST", f"/api/games/{gid}/join", {"name": "小李"})
+
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/fill-ai", {}, friend["token"])
+        self.assertEqual(code, 403, "friends can't fill seats")
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/fill-ai", {}, session.host_token)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [(s["kind"], s["name"]) for s in session.public_seats()],
+            [("human", "老王"), ("human", "小李"), ("ai", "李哥"), ("ai", "赵总")],
+            "the friend keeps their seat; only open seats get an AI",
+        )
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/new-game", {}, session.host_token)
+        self.assertEqual(code, 200)
+        code, _ = _invoke_handler(registry, "POST", f"/api/games/{gid}/fill-ai", {}, session.host_token)
+        self.assertEqual(code, 409, "seats are locked once the start is accepted")
 
 
 class TestSeatsAndJoining(unittest.TestCase):
@@ -687,6 +724,7 @@ class TestSeatsAndJoining(unittest.TestCase):
         import themes
 
         session = GameSession()
+        session.fill_open_seats_with_ai()
         session.configure_seat(3, "open")
         _token, pid = session.join("   ")
         self.assertEqual(pid, "p4")

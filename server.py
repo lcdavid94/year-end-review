@@ -11,6 +11,7 @@ from the `X-Seat-Token` header (issued when creating or joining a game), never f
 - GET  /api/games/<id>/state           the caller's own view (+ "seats", "me"); without a seat: a "join" view
 - POST /api/games/<id>/join            {"name"} take the first open seat (lobby only) -> {"token", "player_id"}
 - POST /api/games/<id>/seats           host only, lobby only: {"index", "kind"?, "name"?, "model"?}
+- POST /api/games/<id>/fill-ai         host only, lobby only: put an AI in every seat still open
 - POST /api/games/<id>/reissue         host only, any time: {"index"} revoke a friend's token so the next
                                        visitor to join takes that seat over (same player, same cards)
 - POST /api/games/<id>/move            the caller's move; validated synchronously, 400 on rejection
@@ -35,7 +36,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = ROOT_DIR / "static"
 
 TOKEN_HEADER = "X-Seat-Token"
-_HOST_ACTIONS = {"seats", "reissue", "new-game", "next-round", "lobby"}
+_HOST_ACTIONS = {"seats", "fill-ai", "reissue", "new-game", "next-round", "lobby"}
 _POST_ACTIONS = _HOST_ACTIONS | {"join", "move"}
 _EVENT_ROUTES = {
     "new-game": "new_game",
@@ -192,6 +193,8 @@ class GameHTTPHandler(SimpleHTTPRequestHandler):
                 session.submit({"type": "human_move", "player_id": player_id, "payload": body})
             elif action == "seats":
                 session.configure_seat(body.get("index"), body.get("kind"), body.get("name"), body.get("model"))
+            elif action == "fill-ai":
+                session.fill_open_seats_with_ai()
             elif action == "reissue":
                 session.reissue_seat(body.get("index"))
             elif action == "new-game":
