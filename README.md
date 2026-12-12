@@ -2,7 +2,7 @@
 
 A browser card game for 3–6 seats: play alone against local AI opponents, or invite friends to take some of the seats. Zero API keys, zero cloud dependencies.
 
-AI seats use local PyTorch neural networks (easy / medium / hard) at 3–4 player tables. The networks only know four seats, so 5–6 player tables play every AI seat with a simpler rule-based bot.
+AI seats use local PyTorch neural networks (easy / medium / hard). The networks only know four seats so far, so at 5–6 player tables pick **rule（规则 AI · 测试用）** for AI seats: a simple rule-based bot meant for testing until the networks are retrained for bigger tables.
 
 > 📖 **背景故事与完整中文规则**：参见 [RULES_ZH.md](RULES_ZH.md)
 

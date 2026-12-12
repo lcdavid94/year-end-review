@@ -126,7 +126,6 @@ def build_deck(rng: random.Random, theme_id: str | None = None) -> tuple[list[st
 MIN_SEATS = 3
 MAX_SEATS = 6
 DEFAULT_SEATS = 4
-NN_MAX_SEATS = 4  # The RL observation encoder covers at most four seats; bigger tables use the rule bot.
 
 
 def _new_player(pid: str, name: str, is_human: bool, model: str) -> dict[str, Any]:

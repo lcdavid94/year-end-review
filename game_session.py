@@ -12,11 +12,10 @@ Guarantees:
   on illegal moves without blocking on CPU animations.
 - Seats (online play): engine.MIN_SEATS..MAX_SEATS seats (DEFAULT_SEATS to start, the host picks the
   count) in turn order; seat 0 is the host, the others start open for friends to join, and the host can
-  put an AI in any of them. Tables bigger than engine.NN_MAX_SEATS play their AI seats with the rule bot. Each human seat owns a
-  secret token; the HTTP layer resolves the caller's player id from that token only. Seats can be
-  configured and joined only in the lobby, and are locked from the moment a match start is accepted
-  (`begin_match`) until the table returns to the lobby, so the running match and the seats always agree.
-  Every change bumps `state_version` so all browsers re-render.
+  put an AI in any of them. Each human seat owns a secret token; the HTTP layer resolves the caller's
+  player id from that token only. Seats can be configured and joined only in the lobby, and are locked
+  from the moment a match start is accepted (`begin_match`) until the table returns to the lobby, so the
+  running match and the seats always agree. Every change bumps `state_version` so all browsers re-render.
 - Presence: a seat is "online" while its holder keeps polling (seen within ONLINE_WINDOW_S). The host can
   reissue an offline friend's seat at any time, even mid-match: its token is revoked and the next visitor
   to join takes the seat over as the same player (same id, name and cards).
@@ -38,7 +37,7 @@ import presentation as presentation_mod
 import themes
 
 
-AI_MODELS = ("nn_easy", "nn_medium", "nn_hard")
+AI_MODELS = ("nn_easy", "nn_medium", "nn_hard", "rule")  # "rule": the temporary rule bot (rule_bot.py)
 MAX_NAME_LEN = 24
 ONLINE_WINDOW_S = 10.0  # browsers poll every 250 ms; this many seconds of silence means "offline"
 
@@ -324,8 +323,6 @@ class GameSession:
             waiting = [i + 1 for i, s in enumerate(self.seats) if s["kind"] == "open"]
             if waiting:
                 raise SeatError(f"Waiting for players to join seat(s) {', '.join(map(str, waiting))}.")
-            # The neural network only knows four seats; bigger tables play every AI seat with the rule bot.
-            rule_only = len(self.seats) > engine.NN_MAX_SEATS
             return {
                 "theme": theme,
                 "sanity_check_stop_on_insane": bool(sanity_check_stop_on_insane),
@@ -336,7 +333,7 @@ class GameSession:
                         "id": s["id"],
                         "name": s["name"],
                         "is_human": s["kind"] == "human",
-                        "model": "rule" if rule_only and s["kind"] == "ai" else s["model"],
+                        "model": s["model"],
                     }
                     for s in self.seats
                 ],

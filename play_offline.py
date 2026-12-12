@@ -76,7 +76,7 @@ def main() -> None:
             "Run `python rl/train_ppo.py` first to train the local PyTorch models."
         )
 
-    # The rule bot plays tables bigger than the neural network supports (5-6 players).
+    # AI seats set to "rule" use the temporary rule bot; all others use the neural networks.
     factory = with_rule_bot(make_nn_agent_factory(models_dir=MODELS_DIR, default_checkpoint=default_ckpt))
     registry = GameRegistry(
         lambda session: RefereeController(

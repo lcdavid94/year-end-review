@@ -55,7 +55,7 @@ class TestRuleBotRouting(unittest.TestCase):
     def test_rule_model_is_supported_by_the_referee(self) -> None:
         self.assertEqual(rr.normalize_model("rule"), "rule")
 
-    def test_with_rule_bot_uses_the_rule_bot_for_rule_seats_and_big_tables(self) -> None:
+    def test_with_rule_bot_only_routes_rule_seats_to_the_rule_bot(self) -> None:
         calls: list[str] = []
 
         def nn_factory(_pid: str, _model: str):
@@ -66,18 +66,14 @@ class TestRuleBotRouting(unittest.TestCase):
             return call_turn
 
         factory = rule_bot.with_rule_bot(nn_factory)
-        small = engine.create_match({"seats": _seats(4)}, seed=3)
         big = engine.create_match({"seats": _seats(6)}, seed=3)
-        for state in (small, big):
-            engine.advance_until_input(state)
+        engine.advance_until_input(big)
+        actor = big["players"][big["current_player_idx"]]["id"]
 
         async def run():
-            nn_seat = factory("p1", "nn_easy")
-            self.assertEqual(await nn_seat(small, small["players"][small["current_player_idx"]]["id"]), {"nn": True})
-            move = await nn_seat(big, big["players"][big["current_player_idx"]]["id"])
-            self.assertIn("card_id", move)  # the rule bot answered for the 6-seat table
-            rule_seat = factory("p2", "rule")
-            move = await rule_seat(small, small["players"][small["current_player_idx"]]["id"])
+            # No table-size check: an NN seat stays an NN seat even at six players.
+            self.assertEqual(await factory("p1", "nn_easy")(big, actor), {"nn": True})
+            move = await factory("p2", "rule")(big, actor)
             self.assertIn("card_id", move)
 
         asyncio.run(run())
@@ -122,20 +118,19 @@ class TestSessionPlayerCount(unittest.TestCase):
         with self.assertRaises(SeatError):
             session.set_player_count(5)
 
-    def test_big_tables_play_ai_seats_with_the_rule_bot(self) -> None:
+    def test_ai_seats_keep_the_chosen_model_at_any_table_size(self) -> None:
         session = GameSession()
-        session.fill_open_seats_with_ai()
-        session.configure_seat(1, model="nn_hard")
-        cfg = session.match_config("zh")
-        self.assertEqual([s["model"] for s in cfg["seats"]], [None, "nn_hard", "nn_easy", "nn_easy"])
         session.set_player_count(5)
         session.fill_open_seats_with_ai()
+        session.configure_seat(1, model="nn_hard")
+        session.configure_seat(2, model="rule")
         cfg = session.match_config("zh")
-        self.assertEqual([s["model"] for s in cfg["seats"]], [None, "rule", "rule", "rule", "rule"])
-        self.assertEqual(session.seats[1]["model"], "nn_hard")  # kept for when the table shrinks again
+        self.assertEqual([s["model"] for s in cfg["seats"]], [None, "nn_hard", "rule", "nn_easy", "nn_easy"])
         self.assertEqual([s["name"] for s in session.seats[1:]], ["张阿姨", "李哥", "赵总", "钱姐"])
+        with self.assertRaises(SeatError):
+            session.configure_seat(3, model="gpt")
         state = engine.create_match(cfg, seed=5)
-        self.assertEqual(len(state["players"]), 5)
+        self.assertEqual([p["model"] for p in state["players"]], ["human", "nn_hard", "rule", "nn_easy", "nn_easy"])
 
     def test_http_count_change_is_host_only(self) -> None:
         registry, gid, session, _queue = _seated_game()

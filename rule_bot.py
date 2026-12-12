@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Rule-based AI for any table size.
+Rule-based AI for any table size (temporary, for testing).
 
-The neural-network bots only understand four seats (see rl/encoding.py), so tables of five or six use this
-bot for every AI seat. It works straight from engine.compute_legal_moves(), so it never needs a fixed seat
-layout, and it only reads what the player itself could know: its hand, everyone's public discards and
-tokens, and its own private notes (cards it has peeked at or traded for).
+The neural-network bots only understand four seats so far (see rl/encoding.py). Until they're retrained,
+the host can pick this bot (model "rule") for AI seats, e.g. at 5-6 player tables; it's meant to be
+removed once the NN bots support every table size. Nothing picks it automatically.
+
+It works straight from engine.compute_legal_moves(), so it never needs a fixed seat layout, and it only
+reads what the player itself could know: its hand, everyone's public discards and tokens, and its own
+private notes (cards it has peeked at or traded for).
 """
 
 from __future__ import annotations
@@ -200,20 +203,13 @@ def make_rule_agent(rng: random.Random | None = None) -> AgentCallable:
 
 
 def with_rule_bot(nn_factory: AgentFactory) -> AgentFactory:
-    """Wrap the neural-network agent factory: the rule bot plays `rule` seats and any table bigger than
-    the neural network supports; everything else goes to the neural network."""
+    """Wrap the neural-network agent factory so seats whose model is `rule` get the rule bot; every other
+    seat goes to the neural network as before."""
     rule_agent = make_rule_agent()
 
     def factory(player_id: str, model_key: str) -> AgentCallable:
         if model_key == RULE_MODEL:
             return rule_agent
-        nn_agent = nn_factory(player_id, model_key)
-
-        async def call_turn(state: dict[str, Any], pid: str) -> dict[str, Any]:
-            if len(state["players"]) > engine.NN_MAX_SEATS:
-                return await rule_agent(state, pid)
-            return await nn_agent(state, pid)
-
-        return call_turn
+        return nn_factory(player_id, model_key)
 
     return factory

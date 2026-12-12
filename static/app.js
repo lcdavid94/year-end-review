@@ -7,7 +7,6 @@ let lastSeenSessionId = null;
 let lastSeenVersion = -1;
 let lastSeenViewerId = null;
 let pendingSubmission = false;
-const NN_MAX_SEATS = 4; // tables bigger than this play their AI seats with the rule bot (engine.NN_MAX_SEATS)
 let submitSafetyTimer = null;
 
 // Theme / localization state (loaded once from /api/config)
@@ -287,10 +286,9 @@ function renderLobby(state) {
     { value: "nn_easy", label: ui("model_nn_easy") },
     { value: "nn_medium", label: ui("model_nn_medium") },
     { value: "nn_hard", label: ui("model_nn_hard") },
+    { value: "rule", label: ui("model_rule") },
   ];
   const dis = isHost ? "" : "disabled";
-  // The neural-network AIs only know four seats; bigger tables play every AI seat with the rule bot.
-  const ruleOnly = seats.length > NN_MAX_SEATS;
 
   container.innerHTML = seats
     .map((seat) => {
@@ -323,11 +321,7 @@ function renderLobby(state) {
           </div>
           <div class="form-group">
             <label>${escapeHtml(ui("label_cpu_model"))}</label>
-            ${
-              ruleOnly
-                ? `<div class="seat-status">${escapeHtml(ui("model_rule"))}</div>`
-                : `<select class="seat-model" ${dis}>${modelOpts}</select>`
-            }
+            <select class="seat-model" ${dis}>${modelOpts}</select>
           </div>`;
       } else if (seat.kind === "open") {
         bodyHtml = `<div class="seat-status">${escapeHtml(ui("seat_waiting_friend"))}</div>`;
