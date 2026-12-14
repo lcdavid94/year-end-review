@@ -233,7 +233,6 @@
     "model_nn_easy": "nn_easy（本地神经网络 · 简单）",
     "model_nn_medium": "nn_medium（本地神经网络 · 中等）",
     "model_nn_hard": "nn_hard（本地神经网络 · 困难）",
-    "model_rule": "rule（规则 AI · 测试用）",
     "round_prefix": "第 ",
     "round_suffix": " 局",
     "deck_label": "牌堆：",

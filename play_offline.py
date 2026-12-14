@@ -22,7 +22,6 @@ import webbrowser
 from game_registry import GameRegistry
 from referee_runner import RefereeController
 from rl.nn_agent import DIFFICULTY_DEFAULTS, MODEL_FILE, MODELS_DIR, make_nn_agent_factory
-from rule_bot import with_rule_bot
 from server import make_server
 
 
@@ -70,10 +69,7 @@ def main() -> None:
             "Run `python rl/train_ppo.py` first to train the local PyTorch model."
         )
 
-    # AI seats set to "rule" use the temporary rule bot; all others use the neural networks.
-    factory = with_rule_bot(
-        make_nn_agent_factory(models_dir=MODELS_DIR, default_style=DIFFICULTY_DEFAULTS[args.default_difficulty])
-    )
+    factory = make_nn_agent_factory(models_dir=MODELS_DIR, default_style=DIFFICULTY_DEFAULTS[args.default_difficulty])
     registry = GameRegistry(
         lambda session: RefereeController(
             agent_factory=factory,

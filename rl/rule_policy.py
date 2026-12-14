@@ -6,8 +6,8 @@ It picks straight from engine.compute_legal_moves(), so it works at any table si
 only reads what its player could know: its hand, everyone's public discards and tokens, and its own
 private notes (cards it has peeked at or traded for).
 
-Used as the training opponent and yardstick (rl/env.py `heuristic_policy`, via move_to_action_idx), and,
-until the neural networks support every table size, by the game's temporary "rule" AI seats (rule_bot.py).
+Used as the training opponent and yardstick (rl/env.py `heuristic_policy`, via move_to_action_idx; also
+rl/calibrate_difficulty.py), and for nn_agent's self-knockout block (is_self_defeating). Not a game AI option.
 """
 
 from __future__ import annotations

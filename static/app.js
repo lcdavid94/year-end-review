@@ -288,7 +288,6 @@ function renderLobby(state) {
     { value: "nn_easy", label: ui("model_nn_easy") },
     { value: "nn_medium", label: ui("model_nn_medium") },
     { value: "nn_hard", label: ui("model_nn_hard") },
-    { value: "rule", label: ui("model_rule") },
   ];
   const dis = isHost ? "" : "disabled";
 
